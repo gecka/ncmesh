@@ -56,6 +56,7 @@ type Endpoint struct {
 	answers           map[string][]netip.Addr
 	activeInvite      *invite
 	events            chan Event
+	unsent            []unsentEvents
 	local             credentials
 	store             *store
 	socket            *net.UDPConn
@@ -470,6 +471,7 @@ func (e *Endpoint) run() {
 				e.mu.Unlock()
 				return
 			}
+			e.flushEvents()
 			e.expireInvite(now)
 			if now.Sub(e.refill) >= time.Second {
 				e.budget = 64

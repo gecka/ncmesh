@@ -35,7 +35,9 @@ import ncmesh "github.com/norma-core/ncmesh/src/shared/meshgo"
   messages of 1–8,192 bytes each. A message that encodes a valid stream
   segment is reserved for the stream multiplexer.
 - Drain `Events()` for `PeerConnected`, `PeerMigrated`, `MessageReceived` and
-  `PeerClosed`. The 256-entry queue drops new events when full. Use
+  `PeerClosed`. When the 256-entry queue is full, messages are
+  dropped. Each peer's last close and the connection or migration after it
+  wait for room, with earlier changes merged into them. Use
   `PeerStatus(id)` or `AllStatuses()` to inspect current paths and RTTs.
   `RekeyPeer(id)` starts a replacement handshake. `ClosePeer(id, reason)`
   sends an authenticated one-byte reason and closes the peer's streams.

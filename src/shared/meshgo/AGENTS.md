@@ -9,7 +9,8 @@
 - In `openLimited` (`record.go`), `r.Number == 0` **is valid** (every session's first
   packet; `s.seen[n%1024] == n+1` accepts `0`). Do not reject zero record numbers (unlike
   16-byte enrollment nonces in C11 `enroll.c`; `enrollment.go` does not reject zero yet).
-- Keep the 256-entry event channel non-blocking and wipe derived keys via `clear(...)`.
+- Keep the 256-entry event channel non-blocking. Drop messages when it is full, but keep
+  each peer's last close and what followed it, at most `MaxPeers` peers. Wipe derived keys via `clear(...)`.
 - Bound TCP reads and writes. Reset registration on reconnect. Keep probes independent
   of discovery queries and test timeouts with `testing/synctest`.
 - Publish only a synced, complete seed without replacement. Follow the seed directory
