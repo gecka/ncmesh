@@ -78,6 +78,10 @@ func privateAttributes(directory bool) (*windows.SecurityAttributes, error) {
 	return &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}, nil
 }
 
+// SetSecurityInfo propagates to existing children, which can include a
+// separately managed seed directory. Update only the validated handle.
+var ntSetSecurityObject = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtSetSecurityObject")
+
 func ensureDir(dir string, kind directoryKind) error {
 	if err := os.MkdirAll(filepath.Dir(filepath.Clean(dir)), 0700); err != nil {
 		return err
@@ -95,14 +99,10 @@ func ensureDir(dir string, kind directoryKind) error {
 	}
 	repair := err != nil && kind == ownedDir
 	access := uint32(windows.FILE_READ_ATTRIBUTES)
-	share := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE)
 	if repair {
-		// Attribute-only opens do not enforce sharing. Request directory read
-		// access so exclusive sharing prevents propagation to existing children.
-		access |= windows.FILE_LIST_DIRECTORY | windows.READ_CONTROL | windows.WRITE_DAC
-		share = 0
+		access |= windows.WRITE_DAC
 	}
-	h, err := windows.CreateFile(p, access, share, nil, windows.OPEN_EXISTING,
+	h, err := windows.CreateFile(p, access, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING,
 		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
 		return os.NewSyscallError("CreateFileW(directory)", err)
@@ -118,16 +118,12 @@ func ensureDir(dir string, kind directoryKind) error {
 	if !repair {
 		return nil
 	}
-	acl, _, err := attrs.SecurityDescriptor.DACL()
-	if err != nil {
-		return err
+	status, _, _ := ntSetSecurityObject.Call(uintptr(h), windows.DACL_SECURITY_INFORMATION,
+		uintptr(unsafe.Pointer(attrs.SecurityDescriptor)))
+	if int32(status) < 0 {
+		return os.NewSyscallError("NtSetSecurityObject", windows.NTStatus(status).Errno())
 	}
-	if acl == nil { // A null DACL would grant everyone full access.
-		return os.ErrInvalid
-	}
-	err = windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil)
-	return os.NewSyscallError("SetSecurityInfo", err)
+	return nil
 }
 
 func createPrivateTemp(dir string) (*os.File, error) {

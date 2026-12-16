@@ -8,21 +8,23 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::null_mut;
+use windows_sys::Wdk::Storage::FileSystem::NtSetSecurityObject;
 use windows_sys::Win32::{
-    Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree},
+    Foundation::{
+        GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree, RtlNtStatusToDosError,
+    },
     Security::{
         Authorization::{
             ConvertSidToStringSidA, ConvertStringSecurityDescriptorToSecurityDescriptorA,
-            SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
+            SDDL_REVISION_1,
         },
-        DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
-        PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
+        DACL_SECURITY_INFORMATION, GetTokenInformation, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
         TOKEN_QUERY, TOKEN_USER, TokenUser,
     },
     Storage::FileSystem::{
         CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, MoveFileW, OPEN_ALWAYS, READ_CONTROL, WRITE_DAC,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        MoveFileW, OPEN_ALWAYS, WRITE_DAC,
     },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
@@ -88,37 +90,20 @@ impl Private {
     }
 
     fn apply_to(&self, dir: &File) -> io::Result<()> {
-        let (mut present, mut acl, mut defaulted) = (0, null_mut(), 0);
-        // SAFETY: the ACL is borrowed from our live descriptor through SetSecurityInfo.
-        if unsafe {
-            GetSecurityDescriptorDacl(
-                self.0.lpSecurityDescriptor,
-                &mut present,
-                &mut acl,
-                &mut defaulted,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        // A null DACL would grant everyone full access.
-        if present == 0 || acl.is_null() {
-            return Err(io::Error::from(io::ErrorKind::InvalidData));
-        }
-        // SAFETY: this is the same open directory we checked for reparse points.
+        // SetSecurityInfo also changes ACLs of existing children. Apply only
+        // the protected DACL of this directory, preserving external seed stores.
+        // SAFETY: the checked handle and descriptor remain valid for the call.
         let status = unsafe {
-            SetSecurityInfo(
+            NtSetSecurityObject(
                 dir.as_raw_handle(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                acl,
-                null_mut(),
+                DACL_SECURITY_INFORMATION,
+                self.0.lpSecurityDescriptor,
             )
         };
-        if status != 0 {
-            return Err(io::Error::from_raw_os_error(status as i32));
+        if status < 0 {
+            // SAFETY: the input is the NTSTATUS returned above.
+            let code = unsafe { RtlNtStatusToDosError(status) };
+            return Err(io::Error::from_raw_os_error(code as i32));
         }
         Ok(())
     }
@@ -161,18 +146,12 @@ pub(super) fn ensure_dir(path: &Path, kind: Directory) -> io::Result<()> {
         }
     }
     let repair = !created && matches!(kind, Directory::Owned);
-    let mut options = fs::OpenOptions::new();
-    options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-    if repair {
-        // Attribute-only opens do not enforce sharing. Request directory read
-        // access so exclusive sharing prevents propagation to existing children.
-        options
-            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)
-            .share_mode(0);
-    } else {
-        options.access_mode(FILE_READ_ATTRIBUTES);
-    }
-    let dir = options.open(path)?;
+    let access = FILE_READ_ATTRIBUTES | if repair { WRITE_DAC } else { 0 };
+    let dir = fs::OpenOptions::new()
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .access_mode(access)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(path)?;
     let meta = dir.metadata()?;
     super::reject_reparse_point(&meta)?;
     if !meta.is_dir() {
