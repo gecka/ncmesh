@@ -51,6 +51,10 @@ impl Federation {
     pub(crate) const fn pending_per_source() -> usize {
         4
     }
+    // At 24 verified handshakes per second, the oldest entry survives over 5 s.
+    pub(crate) const fn pending_neighbors() -> usize {
+        128
+    }
     pub(crate) const fn auth_per_source() -> usize {
         4
     }

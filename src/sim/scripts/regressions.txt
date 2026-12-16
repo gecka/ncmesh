@@ -67,6 +67,9 @@
 13 trunks mesh_relay federation::routing_tests::bridge_hit_only_refreshes_the_matching_target
 
 14 rekey mesh_relay federation::routing_tests::auth_init_requires_the_signed_listener_and_current_cookie
+14 rekey mesh_relay federation::routing_tests::forwarded_handshake_cannot_displace_or_reserve_a_neighbor
+14 rekey mesh_relay federation::routing_tests::simultaneous_dials_agree_on_one_session
+14 rekey mesh_relay federation::routing_tests::pending_neighbors_are_bounded_and_expire
 14 rekey mesh_relay federation::routing_tests::rekey_preserves_old_duplicates_and_independent_progress
 14 rekey mesh_relay federation::routing_tests::exhausted_sequence_leaves_replay_state_intact
 14 rekey mesh_relay federation::routing_tests::replay_ring_matches_a_sliding_set_across_wraps_and_jumps

@@ -5,11 +5,17 @@ begin
   Relay-to-relay AuthInit, separate from private peer enrollment. The network
   chooses the recipient ID and cookie presented to the dialer. A listener
   recomputes its MAC for the observed transport path and time bucket. Each
-  outbound attempt signs at most one cookie. Fragment assembly, clock checks
-  and duplicate suppression within a bucket are checked in Rust.
+  outbound attempt signs at most one cookie. The network may forward every
+  message, including the first authenticated frame. Confirmation proves
+  possession of the new key, without attesting physical location.
+
+  Model one listener handover decision per tracked live slot. The incumbent
+  may be present before the attempt or become live while it is pending.
+  Rust handles timeouts, admission limits, replay windows and fragment assembly.
 */
 builtins: signing, hashing
-functions: cookie/2
+functions: cookie/2, kem_pk/1, kem_ct/2, kem_dec/2, kdf/2, mac/2
+equations: kem_dec(kem_ct(kem_pk(sk), ss), sk) = ss
 
 rule Create_Relay:
   let id = h(pk(~sk)) in
@@ -18,9 +24,9 @@ rule Create_Relay:
   [ !Relay(id,~sk,~secret), Out(<id,pk(~sk)>) ]
 
 rule Start:
-  [ !Relay(a,sk,secret), Fr(~n), Fr(~ek) ]
+  [ !Relay(a,sk,secret), Fr(~n), Fr(~dk) ]
   -->
-  [ Dial(a,sk,~n,~ek), Out(<a,~n>) ]
+  [ Dial(a,sk,~n,~dk), Out(<a,~n>) ]
 
 rule Challenge:
   let c = cookie(secret,<path,bucket,a,n>) in
@@ -29,18 +35,56 @@ rule Challenge:
   [ Out(<b,n,c>) ]
 
 rule Sign_Init:
-  let m = <'init',a,b,n,c,ek> in
-  [ Dial(a,sk,n,ek), In(<b,n,c>) ]
+  let ek = kem_pk(dk)
+      m = <'init',a,b,n,c,ek> in
+  [ Dial(a,sk,n,dk), In(<b,n,c>) ]
   --[ SignedInit(a,b,n,c,ek) ]->
-  [ Out(<m,sign(m,sk)>) ]
+  [ AwaitReply(a,b,n,dk), Out(<m,sign(m,sk)>) ]
 
 rule Check_Init:
   let c = cookie(secret,<path,bucket,a,n>)
       m = <'init',a,b,n,c,ek>
+      reply = <'resp',b,a,n,~rn,kem_ct(ek,~ss)>
+      key = kdf(~ss,<a,b,n,~rn>)
   in
-  [ !Relay(b,sk,secret), !Relay(a,ak,other),
+  [ !Relay(b,sk,secret), !Relay(a,ak,other), Fr(~ss), Fr(~rn),
     In(<path,bucket,m,sign(m,ak)>) ]
-  --[ CheckedInit(a,b,path,bucket,n,c,ek) ]->
+  --[ CheckedInit(a,b,path,bucket,n,c,ek), Staged(a,b,path,n,~rn) ]->
+  [ Pending(a,b,path,n,~rn,key), Out(<reply,sign(reply,sk)>) ]
+
+rule First_Frame:
+  let reply = <'resp',b,a,n,rn,ct>
+      key = kdf(kem_dec(ct,dk),<a,b,n,rn>)
+  in
+  [ AwaitReply(a,b,n,dk), !Relay(b,sk,secret), In(<reply,sign(reply,sk)>) ]
+  --[ DialerSent(a,b,n,rn) ]->
+  [ Out(mac(key,<'frame',a>)) ]
+
+// Allow a valid first frame to be forwarded on the candidate path even
+// while another path is live. Check the incumbent independently at commit.
+rule Confirm:
+  [ Pending(a,b,path,n,rn,key), In(<path,mac(key,<'frame',a>)>) ]
+  --[ Confirmed(a,b,path,n,rn) ]->
+  [ Candidate(a,b,path,n,rn) ]
+
+rule Track_Incumbent:
+  [ Fr(~slot), In(<a,b,old>) ]
+  --[ Incumbent(~slot,a,b,old) ]->
+  [ Live(~slot,a,b,old) ]
+
+rule Expire:
+  [ Live(slot,a,b,old) ]
+  --[ Expired(slot) ]->
+  [ Vacant(slot,a,b) ]
+
+rule Rekey_In_Place:
+  [ Live(slot,a,b,path), Candidate(a,b,path,n,rn) ]
+  --[ Installed(slot,a,b,path,n,rn) ]->
+  []
+
+rule Replace_Expired:
+  [ Vacant(slot,a,b), Candidate(a,b,path,n,rn) ]
+  --[ Installed(slot,a,b,path,n,rn) ]->
   []
 
 lemma bound_listener_and_cookie:
@@ -56,5 +100,27 @@ lemma single_context_per_attempt:
 lemma distinct_relays_authenticate:
   exists-trace
   "Ex a b p x n c ek #i. CheckedInit(a,b,p,x,n,c,ek)@i & not (a = b)"
+
+lemma installation_requires_fresh_key_confirmation:
+  "All slot a b p n r #i. Installed(slot,a,b,p,n,r)@i ==>
+     (Ex #j #k #l. Staged(a,b,p,n,r)@j & DialerSent(a,b,n,r)@k &
+                   Confirmed(a,b,p,n,r)@l & j < k & k < l & l < i)"
+
+lemma different_path_requires_expiry:
+  "All slot a b old p n r #j #i.
+     Incumbent(slot,a,b,old)@j & Installed(slot,a,b,p,n,r)@i & not (old = p) ==>
+       (Ex #k. Expired(slot)@k & j < k & k < i)"
+
+lemma confirmation_can_coexist_with_a_different_live_path:
+  exists-trace
+  "Ex slot a b old p n r #j #i.
+     Incumbent(slot,a,b,old)@j & Confirmed(a,b,p,n,r)@i & j < i &
+     not (a = b) & not (old = p) & not (Ex #k. Expired(slot)@k)"
+
+lemma confirmed_failover_succeeds_after_expiry:
+  exists-trace
+  "Ex slot a b old p n r #j #i.
+     Incumbent(slot,a,b,old)@j & Installed(slot,a,b,p,n,r)@i &
+     not (old = p) & not (a = b)"
 
 end

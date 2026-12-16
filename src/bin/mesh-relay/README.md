@@ -8,6 +8,12 @@ Relays establish a trunk independently of peer pairing. The dialing relay
 signs the listener ID, the path-bound cookie, its nonce and a temporary
 ML-KEM encapsulation key. The listener checks the cookie and signature,
 then signs its reply with both IDs, both nonces and the KEM ciphertext.
+The listener adds the trunk only when the dialer's first authenticated
+frame arrives. While a trunk to that relay is live, a handshake from a
+different address or transport is refused. A relay that moves can
+reconnect once the old trunk times out, after 18 seconds without traffic
+on UDP or 6 seconds on TCP. If both relays dial at once, they keep the
+session dialed by the lower relay ID.
 
 A relay verifies client return-routability with `HELLO` / `CHALLENGE` cookies,
 maintains 30-second circuit bindings capped per client IP (`--per-ip`), and

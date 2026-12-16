@@ -395,8 +395,13 @@ secrecy across compromised relays while the decryption key remains private.
 `proofs/neighbor.spthy` covers the separate relay-to-relay handshake. Each
 dialer signs the listener ID and the cookie issued for its path and time
 bucket. The model checks that one attempt cannot be accepted for a different
-listener, path or bucket. It assumes uncompromised relay keys. Rust checks
-cookie expiry and rejects duplicates within the valid interval.
+listener, path or bucket. It also checks that the listener requires a
+frame authenticated with the new key and that a confirmed path must
+expire before a different path can replace it. The network can forward
+the frame, so confirmation alone cannot establish the dialer's location.
+The model assumes uncompromised relay keys and abstracts expiry as an
+event. Rust enforces the timers, rejects duplicates and resolves
+simultaneous dials.
 
 `proofs/trunk.spthy` models a receive slot in two key generations. It
 checks hop authentication under an explicit key reveal rule, acceptance

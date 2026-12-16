@@ -8,6 +8,9 @@
   `previous: Option<(ReceiveKey, u64)>`, `ReceiveKey.key: Secret<32>`) so old-epoch frames
   cannot advance/lock out the new epoch; keep `cookie_secret`/`tx_key`/receive keys in
   `Secret<N>`.
+- Keep a verified `AuthInit` in `pending_neighbors` until the dialer uses the new key. It
+  must not change routes or reserve an ID. A different path never displaces a live one,
+  because a relay in the middle can forward the first frame too.
 - Canonicalize (`canonicalize_socket_addr`) and scope-check gossip endpoints relative to
   peer scope, preserving loopback tests (`tests/relay_node.rs`).
 - Keep `fed_ticker` unconditional; track TCP/trunk workers under one owner with bounded

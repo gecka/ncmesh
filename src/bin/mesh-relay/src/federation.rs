@@ -333,6 +333,18 @@ impl<const N: usize> Drop for Secret<N> {
     }
 }
 
+/// A verified `AuthInit` whose sender has not yet used the new key. It owns no
+/// route and cannot affect a live neighbor.
+struct PendingNeighbor {
+    relay_id: NodeId,
+    pk: PublicKey,
+    adv_udp: Option<SocketAddr>,
+    adv_tcp: Option<SocketAddr>,
+    tx_key: Secret<32>,
+    rx: ReceiveKey,
+    created_ms: u64,
+}
+
 struct AuthenticatedNeighbor {
     relay_id: NodeId,
     short_id: [u8; RELAY_SHORT_ID_SIZE],
@@ -344,6 +356,8 @@ struct AuthenticatedNeighbor {
     tx_data_seq: u64,
     rx: ReceiveKey,
     previous: Option<(ReceiveKey, u64)>,
+    // Our own dial finished, but the listener has not used the new key yet.
+    awaiting_frame: bool,
     tx_seq: u64,
     quality: TrunkQuality,
     last_rx_ms: u64,
@@ -362,7 +376,23 @@ struct ReceiveKey {
     partial: HashMap<u64, Vec<u8>>,
 }
 
+impl AuthenticatedNeighbor {
+    fn expired(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.last_rx_ms) > Limits::neighbor_timeout_ms(self.ep.is_tcp)
+    }
+}
+
 impl ReceiveKey {
+    fn new(key: Secret<32>) -> Self {
+        Self {
+            data_key: key.data_key(),
+            key,
+            control: ReplayWindow::default(),
+            data: ReplayWindow::default(),
+            partial: HashMap::new(),
+        }
+    }
+
     fn trunk(&mut self, kind: u8, seq: u64, body: &[u8]) -> Option<Vec<u8>> {
         let start = match kind {
             INNER_TRUNK if (1..=TRUNK_BODY).contains(&body.len()) => return Some(body.to_vec()),
@@ -733,6 +763,7 @@ pub struct FederationEngine {
     cooldown: HashMap<SubnetBucket, u64>,
     neighbors: HashMap<NodeId, AuthenticatedNeighbor>,
     neighbor_by_ep: HashMap<TrunkEndpoint, NodeId>,
+    pending_neighbors: HashMap<TrunkEndpoint, PendingNeighbor>,
 
     // Matching the self-certifying ID does not prove possession.
     pending_pks: HashMap<NodeId, (PublicKey, u64, NodeId)>,
@@ -799,6 +830,7 @@ impl FederationEngine {
             consumed: HashMap::new(),
             neighbors: HashMap::new(),
             neighbor_by_ep: HashMap::new(),
+            pending_neighbors: HashMap::new(),
             pending_pks: HashMap::new(),
             relay_pks,
             short_to_full,
@@ -885,6 +917,7 @@ impl FederationEngine {
             self.targets.insert(key, seed);
         }
         self.outbound_hs.retain(|ep, _| !retired.contains(ep));
+        self.pending_neighbors.retain(|ep, _| !retired.contains(ep));
         self.outbox.retain(|packet| !retired.contains(&packet.dst));
         let mut close = Vec::new();
         let mut changed = false;
@@ -1123,6 +1156,8 @@ impl FederationEngine {
         self.consumed.retain(|_, expiry| now_ms < *expiry);
         self.inbound_hs
             .retain(|h| now_ms.saturating_sub(h.created_ms) <= HANDSHAKE_TTL_MS);
+        self.pending_neighbors
+            .retain(|_, p| now_ms.saturating_sub(p.created_ms) <= HANDSHAKE_TTL_MS);
         self.reassemblies
             .retain(|_, r| now_ms.saturating_sub(r.created_ms) <= REASSEMBLY_TTL_MS);
         for list in self.presence_by_client.values_mut() {
@@ -1146,9 +1181,7 @@ impl FederationEngine {
         let dead_ids: Vec<NodeId> = self
             .neighbors
             .iter()
-            .filter(|(_, n)| {
-                now_ms.saturating_sub(n.last_rx_ms) > Limits::neighbor_timeout_ms(n.ep.is_tcp)
-            })
+            .filter(|(_, n)| n.expired(now_ms))
             .map(|(id, _)| *id)
             .collect();
         for id in dead_ids {
@@ -1423,9 +1456,7 @@ impl FederationEngine {
         match pb::packet_kind(datagram) {
             pb::PACKET_NEIGHBOR_HELLO => self.on_peer_hello(ep, datagram, now_ms),
             pb::PACKET_NEIGHBOR_COOKIE => self.on_peer_cookie(ep, datagram, now_ms),
-            pb::PACKET_AUTH_INIT => {
-                self.on_auth_init_chunk(ep, datagram, live_local_clients, now_ms)
-            }
+            pb::PACKET_AUTH_INIT => self.on_auth_init_chunk(ep, datagram, now_ms),
             pb::PACKET_AUTH_REPLY => {
                 self.on_auth_resp_chunk(ep, datagram, live_local_clients, now_ms)
             }
@@ -1549,13 +1580,7 @@ impl FederationEngine {
         }
     }
 
-    fn on_auth_init_chunk(
-        &mut self,
-        ep: TrunkEndpoint,
-        d: &[u8],
-        live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
-        now_ms: u64,
-    ) {
+    fn on_auth_init_chunk(&mut self, ep: TrunkEndpoint, d: &[u8], now_ms: u64) {
         let Some(frame) = pb::AuthInit::read(d) else {
             return;
         };
@@ -1659,7 +1684,8 @@ impl FederationEngine {
             (None, sender_id, init_nonce),
             now_ms.saturating_add(2 * COOKIE_BUCKET_MS),
         );
-        if !self.can_install(sender_id, ep, now_ms)
+        if !self.can_install(sender_id, ep)
+            || !self.may_take_path(sender_id, ep, now_ms)
             || self.outbox.len() + AUTH_CHUNKS > Limits::outbox_capacity()
         {
             return;
@@ -1710,17 +1736,19 @@ impl FederationEngine {
 
         let (rx_key, tx_key) =
             derive_trunk_keys(&ss.0, &sender_id, &self.local_id, &init_nonce, &resp_nonce);
-        self.install_neighbor(
-            sender_id,
-            peer_pk,
+        // A relay in the middle can forward this exchange from its own address.
+        // Wait for the dialer to use the new key before changing any route.
+        self.stage_neighbor(
             ep,
-            peer_adv_udp,
-            peer_adv_tcp,
-            tx_key,
-            rx_key,
-            10,
-            live_local_clients,
-            now_ms,
+            PendingNeighbor {
+                relay_id: sender_id,
+                pk: peer_pk,
+                adv_udp: peer_adv_udp,
+                adv_tcp: peer_adv_tcp,
+                tx_key,
+                rx: ReceiveKey::new(rx_key),
+                created_ms: now_ms,
+            },
         );
     }
 
@@ -1790,6 +1818,15 @@ impl FederationEngine {
         else {
             return;
         };
+        // The listener may have confirmed its own dial while this one was in
+        // flight. Keep that session; the unused one expires on the other side.
+        if self
+            .neighbors
+            .get(&sender_id)
+            .is_some_and(|old| !old.expired(now_ms))
+        {
+            return;
+        }
         let Ok(ss) = kem_decaps(&completed.dk, &ct) else {
             return;
         };
@@ -1809,17 +1846,79 @@ impl FederationEngine {
             live_local_clients,
             now_ms,
         );
+        if self.neighbor_by_ep.get(&ep) == Some(&sender_id)
+            && let Some(n) = self.neighbors.get_mut(&sender_id)
+        {
+            n.awaiting_frame = true;
+        }
     }
 
-    fn can_install(&self, id: NodeId, ep: TrunkEndpoint, now: u64) -> bool {
-        if ep.is_tcp
-            && self
-                .neighbors
-                .get(&id)
-                .is_some_and(|old| !old.ep.is_tcp && now.saturating_sub(old.last_rx_ms) < 5_000)
+    fn stage_neighbor(&mut self, ep: TrunkEndpoint, pending: PendingNeighbor) {
+        // A newer attempt replaces only the one from the same endpoint. The
+        // handshake work limits keep the oldest entry alive for several RTTs.
+        if !self.pending_neighbors.contains_key(&ep)
+            && self.pending_neighbors.len() >= Limits::pending_neighbors()
+            && let Some(oldest) = self
+                .pending_neighbors
+                .iter()
+                .min_by_key(|(_, p)| p.created_ms)
+                .map(|(ep, _)| *ep)
         {
-            return false;
+            self.pending_neighbors.remove(&oldest);
         }
+        self.pending_neighbors.insert(ep, pending);
+    }
+
+    /// A different path cannot displace a live one, even with a valid first
+    /// frame: a relay in the middle can forward that frame too.
+    fn may_take_path(&self, id: NodeId, ep: TrunkEndpoint, now_ms: u64) -> bool {
+        self.neighbors.get(&id).is_none_or(|old| {
+            old.expired(now_ms)
+                || if old.awaiting_frame {
+                    // Both relays dialed at once. Each keeps the session
+                    // dialed by the lower ID, so they agree on one key.
+                    id.0 < self.local_id.0
+                } else {
+                    old.ep == ep
+                }
+        })
+    }
+
+    fn confirm_pending(
+        &mut self,
+        ep: TrunkEndpoint,
+        source: &[u8],
+        data: bool,
+        message: &[u8],
+        tag: &[u8],
+        now_ms: u64,
+    ) {
+        let Some(p) = self.pending_neighbors.get(&ep) else {
+            return;
+        };
+        if source != p.relay_id.short_relay_id()
+            || now_ms.saturating_sub(p.created_ms) > HANDSHAKE_TTL_MS
+            || !self.may_take_path(p.relay_id, ep, now_ms)
+            || !p.rx.authenticates(data, message, tag)
+        {
+            return;
+        }
+        let p = self.pending_neighbors.remove(&ep).unwrap();
+        self.install_neighbor(
+            p.relay_id,
+            p.pk,
+            ep,
+            p.adv_udp,
+            p.adv_tcp,
+            p.tx_key,
+            p.rx.key,
+            10,
+            &[],
+            now_ms,
+        );
+    }
+
+    fn can_install(&self, id: NodeId, ep: TrunkEndpoint) -> bool {
         !self
             .short_to_full
             .get(&id.short_relay_id())
@@ -1854,7 +1953,7 @@ impl FederationEngine {
         now_ms: u64,
     ) {
         let short_id = relay_id.short_relay_id();
-        if !self.can_install(relay_id, ep, now_ms) {
+        if !self.can_install(relay_id, ep) {
             return;
         }
         // An authenticated direct neighbor takes priority over indirect graph state.
@@ -1900,14 +1999,9 @@ impl FederationEngine {
                 tx_data_key: tx_key.data_key(),
                 tx_data_seq: 1,
                 tx_key,
-                rx: ReceiveKey {
-                    data_key: rx_key.data_key(),
-                    key: rx_key,
-                    control: ReplayWindow::default(),
-                    data: ReplayWindow::default(),
-                    partial: HashMap::new(),
-                },
+                rx: ReceiveKey::new(rx_key),
                 previous: prev_rx,
+                awaiting_frame: false,
                 tx_seq: 1,
                 quality: TrunkQuality::new(init_rtt_ms),
                 last_rx_ms: now_ms,
@@ -2067,11 +2161,19 @@ impl FederationEngine {
         let Ok(inner_kind) = u8::try_from(message.kind) else {
             return None;
         };
-        let &neighbor_id = self.neighbor_by_ep.get(&ep)?;
         let seq = message.sequence;
         let wire_tag = frame.mac;
         let body = message.body;
         let mac_in = frame.message;
+        self.confirm_pending(
+            ep,
+            message.source,
+            is_data(inner_kind),
+            mac_in,
+            wire_tag,
+            now_ms,
+        );
+        let &neighbor_id = self.neighbor_by_ep.get(&ep)?;
         {
             let n = self.neighbors.get_mut(&neighbor_id)?;
             if message.source != n.short_id {
@@ -2095,6 +2197,7 @@ impl FederationEngine {
                 return None;
             }
             n.last_rx_ms = now_ms;
+            n.awaiting_frame = false;
             if data {
                 if !charge(neighbor_id) {
                     return None;
@@ -3024,7 +3127,11 @@ mod routing_tests {
                 client.on_packet(ep, &pkt.payload, &[], now);
             }
         }
-        client.drain_outbox();
+        // The listener installs the route on the dialer's first frame.
+        for pkt in client.drain_outbox() {
+            server.on_packet(ep, &pkt.payload, &[], now);
+        }
+        server.drain_outbox();
         true
     }
 
@@ -3080,11 +3187,15 @@ mod routing_tests {
         for frame in &frames {
             listener.on_packet(ep, &frame.payload, &[], COOKIE_BUCKET_MS);
         }
-        assert_eq!(listener.neighbor_id(ep), Some(id));
+        assert!(listener.neighbor_id(ep).is_none());
         for reply in listener.drain_outbox() {
             dialer.on_packet(ep, &reply.payload, &[], COOKIE_BUCKET_MS);
         }
         assert_eq!(dialer.neighbor_id(ep), Some(listener.local_id));
+        for frame in dialer.drain_outbox() {
+            listener.on_packet(ep, &frame.payload, &[], COOKIE_BUCKET_MS);
+        }
+        assert_eq!(listener.neighbor_id(ep), Some(id));
         let now = 3 * COOKIE_BUCKET_MS;
         listener.neighbors.get_mut(&id).unwrap().last_rx_ms = now;
         listener.on_tick(&[], now);
@@ -3156,6 +3267,193 @@ mod routing_tests {
             );
             assert_eq!(a.neighbors[&b.local_id].tx_data_seq, u64::MAX - 1);
         }
+    }
+
+    fn udp_endpoint(addr: &str) -> TrunkEndpoint {
+        TrunkEndpoint {
+            addr: addr.parse().unwrap(),
+            is_tcp: false,
+        }
+    }
+
+    fn deliver(
+        from: &mut FederationEngine,
+        to: &mut FederationEngine,
+        ep: TrunkEndpoint,
+        now: u64,
+    ) {
+        for pkt in from.drain_outbox() {
+            if pkt.dst == ep {
+                to.on_packet(ep, &pkt.payload, &[], now);
+            }
+        }
+    }
+
+    // A dials a relay that forwards the whole exchange to B, including the
+    // first authenticated frame, so that B sees it from another address.
+    #[test]
+    fn forwarded_handshake_cannot_displace_or_reserve_a_neighbor() {
+        let mut a = test_relay();
+        let mut b = test_relay();
+        a.allowed_relay_ids.insert(b.local_id);
+        b.allowed_relay_ids.insert(a.local_id);
+        let real = udp_endpoint("192.0.2.1:42");
+        let forwarder = udp_endpoint("198.51.100.9:666");
+
+        // An unused session reserves nothing, even with no neighbor yet.
+        a.start_handshake(forwarder, 1);
+        deliver(&mut a, &mut b, forwarder, 1);
+        deliver(&mut b, &mut a, forwarder, 1);
+        let init = a.drain_outbox();
+        for pkt in &init {
+            b.on_packet(forwarder, &pkt.payload, &[], 1);
+        }
+        assert!(b.pending_neighbors.contains_key(&forwarder));
+        assert!(!b.has_neighbor(&a.local_id) && b.relay_pks.len() == 1);
+        // Withhold B's reply. A's real dial still succeeds.
+        b.drain_outbox();
+        assert!(handshake(&mut a, &mut b, real, 2));
+        assert_eq!(b.neighbor_id(real), Some(a.local_id));
+
+        // Now use the staged key itself. The live path must keep working.
+        let p = &b.pending_neighbors[&forwarder];
+        let mut key = Secret::zeroed();
+        key.0.copy_from_slice(p.rx.key.0.as_ref());
+        let frame = |seq| {
+            let message = pb::Control {
+                kind: INNER_PING.into(),
+                source: &a.local_short,
+                sequence: seq,
+                body: &pb::Ping { sent_ms: 3 }.encode(),
+            }
+            .encode();
+            FederationEngine::authenticate(&key, &message)
+        };
+        b.on_packet(forwarder, &frame(1), &[], 3);
+        assert!(b.drain_outbox().is_empty());
+        assert_eq!(b.neighbor_id(real), Some(a.local_id));
+        assert!(b.neighbor_id(forwarder).is_none());
+
+        // A fresh attempt gets no reply while the path is live.
+        a.start_handshake(forwarder, 4);
+        deliver(&mut a, &mut b, forwarder, 4);
+        deliver(&mut b, &mut a, forwarder, 4);
+        deliver(&mut a, &mut b, forwarder, 4);
+        assert!(b.drain_outbox().is_empty());
+        let data = a.wrap_trunk(real, b"ok", |_, _| true).unwrap();
+        assert_eq!(
+            b.on_packet(real, &data[0].payload, &[], 5),
+            Some(b"ok".to_vec())
+        );
+
+        // Expiry permits a real move to another address.
+        let moved = 5 + Limits::neighbor_timeout_ms(false) + 1;
+        b.on_tick(&[], moved);
+        assert!(b.pending_neighbors.is_empty());
+        assert!(handshake(&mut a, &mut b, forwarder, moved));
+        assert_eq!(b.neighbor_id(forwarder), Some(a.local_id));
+        assert!(b.neighbor_id(real).is_none());
+    }
+
+    #[test]
+    fn simultaneous_dials_agree_on_one_session() {
+        // A sees B at `at_a`, and B sees A at `at_b`, for each dial.
+        for same_path in [true, false] {
+            for low_first in [true, false] {
+                let mut x = test_relay();
+                let mut y = test_relay();
+                if x.local_id.0 > y.local_id.0 {
+                    std::mem::swap(&mut x, &mut y);
+                }
+                let first = udp_endpoint("127.0.0.1:42");
+                let second = if same_path {
+                    first
+                } else {
+                    udp_endpoint("127.0.0.1:43")
+                };
+                x.start_handshake(first, 0);
+                y.start_handshake(second, 0);
+                // Cross every flight, so both dials finish before any frame.
+                for _ in 0..4 {
+                    let (from_x, from_y) = (x.drain_outbox(), y.drain_outbox());
+                    let mut to_y = || {
+                        for pkt in &from_x {
+                            y.on_packet(pkt.dst, &pkt.payload, &[], 1);
+                        }
+                    };
+                    let mut to_x = || {
+                        for pkt in &from_y {
+                            x.on_packet(pkt.dst, &pkt.payload, &[], 1);
+                        }
+                    };
+                    if low_first {
+                        to_y();
+                        to_x();
+                    } else {
+                        to_x();
+                        to_y();
+                    }
+                }
+                for _ in 0..4 {
+                    let (from_x, from_y) = (x.drain_outbox(), y.drain_outbox());
+                    for pkt in from_x {
+                        y.on_packet(pkt.dst, &pkt.payload, &[], 2);
+                    }
+                    for pkt in from_y {
+                        x.on_packet(pkt.dst, &pkt.payload, &[], 2);
+                    }
+                }
+                // The lower ID's dial wins. Both sides must use its key, without
+                // depending on the grace period for a previous key.
+                assert_eq!(x.neighbor_id(first), Some(y.local_id));
+                assert_eq!(y.neighbor_id(first), Some(x.local_id));
+                let (nx, ny) = (&x.neighbors[&y.local_id], &y.neighbors[&x.local_id]);
+                assert!(nx.tx_key.0 == ny.rx.key.0 && ny.tx_key.0 == nx.rx.key.0);
+                assert!(!nx.awaiting_frame && !ny.awaiting_frame);
+            }
+        }
+    }
+
+    #[test]
+    fn pending_neighbors_are_bounded_and_expire() {
+        let mut host = test_relay();
+        let pk = test_relay().local_pk;
+        let stage = |host: &mut FederationEngine, port: usize, now| {
+            host.stage_neighbor(
+                TrunkEndpoint {
+                    addr: SocketAddr::from(([127, 0, 0, 1], port as u16)),
+                    is_tcp: false,
+                },
+                PendingNeighbor {
+                    relay_id: pk.node_id(),
+                    pk,
+                    adv_udp: None,
+                    adv_tcp: None,
+                    tx_key: Secret::zeroed(),
+                    rx: ReceiveKey::new(Secret::zeroed()),
+                    created_ms: now,
+                },
+            );
+        };
+        let limit = Limits::pending_neighbors();
+        for i in 0..=limit {
+            stage(&mut host, 1 + i, i as u64);
+        }
+        assert_eq!(host.pending_neighbors.len(), limit);
+        assert!(
+            !host
+                .pending_neighbors
+                .contains_key(&udp_endpoint("127.0.0.1:1"))
+        );
+        // Retrying from a known endpoint evicts nobody else.
+        stage(&mut host, 2, limit as u64 + 1);
+        assert_eq!(host.pending_neighbors.len(), limit);
+        assert!(
+            host.pending_neighbors
+                .contains_key(&udp_endpoint("127.0.0.1:3"))
+        );
+        host.on_tick(&[], limit as u64 + HANDSHAKE_TTL_MS + 2);
+        assert!(host.pending_neighbors.is_empty());
     }
 
     #[test]
@@ -3240,12 +3538,16 @@ mod routing_tests {
         assert!(!host.has_neighbor(&old.local_id));
         host.on_tick(&[], Limits::neighbor_timeout_ms(false) + 2);
         assert_eq!(host.neighbor_id(udp), Some(replacement.local_id));
-        assert!(handshake(
+        // Any live path keeps its place, whichever transport the new one uses.
+        let expired = 1_000 + Limits::neighbor_timeout_ms(false) + 1;
+        assert!(!handshake(
             &mut replacement,
             &mut host,
             tcp,
-            Limits::neighbor_timeout_ms(false) + 3
+            expired - DIAL_RETRY_INTERVAL_MS
         ));
+        host.drain_outbox();
+        assert!(handshake(&mut replacement, &mut host, tcp, expired));
         assert_eq!(replacement.neighbor_id(tcp), Some(host.local_id));
         assert_eq!(host.neighbor_id(tcp), Some(replacement.local_id));
         assert!(host.neighbor_id(udp).is_none());
@@ -3256,16 +3558,11 @@ mod routing_tests {
             addr: "127.0.0.1:43".parse().unwrap(),
             is_tcp: false,
         };
-        assert!(handshake(
-            &mut direct,
-            &mut host,
-            next,
-            Limits::neighbor_timeout_ms(false) + 4
-        ));
+        assert!(handshake(&mut direct, &mut host, next, expired + 1));
         assert_eq!(host.neighbor_id(next), Some(direct.local_id));
         assert!(host.has_neighbor(&replacement.local_id));
         // Only the TCP path goes stale after three missed ping intervals.
-        let deadline = Limits::neighbor_timeout_ms(false) + 3 + Limits::neighbor_timeout_ms(true);
+        let deadline = expired + Limits::neighbor_timeout_ms(true);
         assert!(host.tick_and_retire_tcp(&[], deadline).is_empty());
         assert_eq!(host.tick_and_retire_tcp(&[], deadline + 1), [tcp.addr]);
         assert!(host.neighbor_id(tcp).is_none());
@@ -3713,7 +4010,7 @@ mod routing_tests {
                 payload: &[0; AUTH_CHUNK_CAP],
             }
             .encode();
-            engine.on_auth_init_chunk(ep, &frame, &[], 1002);
+            engine.on_auth_init_chunk(ep, &frame, 1002);
         };
         for nonce in 0..10 {
             chunk(&mut engine, ep, nonce, 0);
