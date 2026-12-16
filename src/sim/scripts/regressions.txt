@@ -69,6 +69,7 @@
 14 rekey mesh_relay federation::routing_tests::auth_init_requires_the_signed_listener_and_current_cookie
 14 rekey mesh_relay federation::routing_tests::forwarded_handshake_cannot_displace_or_reserve_a_neighbor
 14 rekey mesh_relay federation::routing_tests::simultaneous_dials_agree_on_one_session
+14 rekey mesh_relay federation::routing_tests::invalid_sequence_cannot_promote_a_pending_session
 14 rekey mesh_relay federation::routing_tests::pending_neighbors_are_bounded_and_expire
 14 rekey mesh_relay federation::routing_tests::rekey_preserves_old_duplicates_and_independent_progress
 14 rekey mesh_relay federation::routing_tests::exhausted_sequence_leaves_replay_state_intact
