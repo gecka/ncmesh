@@ -1,6 +1,21 @@
 #!/usr/bin/env bash
 # Run local regressions and move a live peer between two isolated LANs.
 set -eEuo pipefail
+usage() {
+    echo "Usage: $0 [--handover-only]"
+    echo "  CONTAINER_ENGINE=docker|podman  SIM_IMAGE=<local runtime image>"
+    echo "  SIM_MOBILE_PROFILE=mobile|slow (slow requires kernel netem)"
+}
+if (( $# > 1 )); then usage >&2; exit 2; fi
+case "${1:-}" in
+    --help|-h) usage; exit 0 ;;
+    ""|--handover-only) ;;
+    *) usage >&2; exit 2 ;;
+esac
+case "${SIM_MOBILE_PROFILE:-mobile}" in
+    mobile|slow) ;;
+    *) usage >&2; exit 2 ;;
+esac
 trap 'echo "Handover stopped at line $LINENO" >&2' ERR
 cd "$(dirname "$0")/../.."
 engine=${CONTAINER_ENGINE:-docker}
@@ -29,7 +44,7 @@ fi
 if [[ ${1:-} != --handover-only ]]; then
     # Ask Cargo for the current executables so stale binaries in target/
     # cannot get selected. Only copy test programs into the isolated runner.
-    tests=$(cargo test --locked --no-run --lib -p ncmesh -p mesh-relay --message-format=json |
+    tests=$(cargo test --locked --no-run --lib -p ncmesh -p mesh-relay --message-format=json-render-diagnostics |
         python3 -c '
 import json, sys
 programs = {}
@@ -72,6 +87,10 @@ relay=$prefix-relay
 fixed=$prefix-fixed
 mobile=$prefix-mobile
 "$engine" network connect --ip 10.194.2.10 "$prefix-2" "$relay"
+for id in "$relay" "$mobile"; do
+    "$engine" cp src/sim/scripts/tcp_handover.py "$id:/tmp/tcp_handover.py"
+done
+"$engine" exec -d "$relay" python3 /tmp/tcp_handover.py server >/dev/null
 "$engine" exec -d "$relay" mesh-relay --tcp-listen 0.0.0.0:47621 >/dev/null
 for peer in "$mobile" "$fixed"; do
     "$engine" exec "$peer" mesh-node keygen --state-dir /state --out-pub /state/local.pub >/dev/null
@@ -84,9 +103,8 @@ share_key "$mobile" "$fixed"
 for peer in "$mobile" "$fixed"; do
     "$engine" exec -d "$peer" sh -c '
         echo $$ >/state/pid
-        exec mesh-node run --state-dir /state --peer /state/remote.pub --relay-only \
-          --tcp-relay 10.194.1.10:47621 --discovery-keepalive-ms 500 \
-          --direct-keepalive-ms 400 --direct-dead-ms 1200 \
+        exec mesh-node run --state-dir /state --peer /state/remote.pub --relay-only --observe-paths \
+          --tcp-relay 10.194.1.10:47621 \
           --send-message handover --send-interval-ms 150 >/state/events 2>&1' >/dev/null
 done
 # Only return counters to the host. Peer metadata stays on the temporary mount.
@@ -94,13 +112,21 @@ messages() {
     "$engine" exec "$1" sh -c 'if [ ! -f /state/events ]; then echo 0; exit; fi
         kill -0 "$(cat /state/pid)" && awk "/^MESSAGE .*handover/{n++} END{print n+0}" /state/events'
 }
+path_events() {
+    "$engine" exec "$1" awk '
+        /^PATH active tcp-relay / { n++ }
+        /^PATH / && !/^PATH active tcp-relay / { bad++ }
+        /^CLOSED / { bad++ }
+        /^CONNECTED / { sessions++ }
+        END { if (bad || !n || sessions != 1) exit 1; print n }' /state/events
+}
 wait_delivery() {
-    local sent=$1 received=$2 end=$((SECONDS+25))
+    local sent=$1 received=$2 count=${3:-4} end=$((SECONDS+25))
     while ((SECONDS < end)); do
         local current_mobile current_fixed
         current_mobile=$(messages "$mobile")
         current_fixed=$(messages "$fixed")
-        if (( current_mobile >= received+4 && current_fixed >= sent+4 )); then
+        if (( current_mobile >= received+count && current_fixed >= sent+count )); then
             return
         fi
         sleep 0.25
@@ -111,14 +137,51 @@ wait_delivery() {
 wait_delivery 0 0
 echo "Connected over TCP on LAN 1"
 "$engine" network connect --ip 10.194.2.30 "$prefix-2" "$mobile"
-"$engine" network disconnect "$prefix-1" "$mobile"
-# The two relay addresses belong to the same host. Keep the destination
-# unchanged while the kernel picks a new source address and next hop.
-"$engine" exec "$mobile" ip route replace 10.194.1.10/32 via 10.194.2.10
-"$engine" exec "$mobile" ip route get 10.194.1.10 | grep -q 'src 10.194.2.30'
-wait_delivery "$(messages "$fixed")" "$(messages "$mobile")"
-"$engine" exec "$mobile" ss -tnH | grep -qE 'ESTAB .*10\.194\.2\.30:.*10\.194\.1\.10:47621'
+start_change() {
+    before_mobile=$(path_events "$mobile")
+    before_fixed=$(path_events "$fixed")
+    start=$SECONDS
+}
+mobile_socket() {
+    "$engine" exec "$mobile" ss -tnH state established dport = :47621 | awk '{print $3}'
+}
+check_path() {
+    local source=$1 end=$((SECONDS+12))
+    "$engine" exec "$mobile" ip route get 10.194.1.10 | grep -Fq "src $source"
+    until "$engine" exec "$mobile" ss -tnH state established dport = :47621 | grep -Fq "$source:"; do
+        if (( SECONDS >= end )); then echo 'Missing replacement mesh TCP connection' >&2; exit 1; fi
+        sleep 0.1
+    done
+    # Take the baseline after the replacement socket is established so
+    # messages from before the transition cannot satisfy the assertion.
+    wait_delivery "$(messages "$fixed")" "$(messages "$mobile")"
+    echo "Two-way delivery after $((SECONDS-start))s including the route change"
+    # Check that the connection remains stable beyond the active TCP timeout.
+    local established after_mobile after_fixed
+    established=$(mobile_socket)
+    [[ $established == "$source:"* ]]
+    wait_delivery "$(messages "$fixed")" "$(messages "$mobile")" 24
+    if [[ -z $established || $established != "$(mobile_socket)" ]]; then
+        echo "Mobile TCP socket changed during the stability check" >&2
+        exit 1
+    fi
+    after_mobile=$(path_events "$mobile")
+    after_fixed=$(path_events "$fixed")
+    if (( after_mobile <= before_mobile || after_fixed <= before_fixed )); then
+        echo "Missing path events (mobile $before_mobile -> $after_mobile, fixed $before_fixed -> $after_fixed)" >&2
+        exit 1
+    fi
+    echo "Confirmed path updates on both peers, stable socket and 24 further messages each way"
+}
+start_change
+"$engine" exec "$mobile" python3 /tmp/tcp_handover.py switch "${SIM_MOBILE_PROFILE:-mobile}"
+check_path 10.194.2.30
+# Lose the serving interface entirely and return to the original LAN.
+start_change
+"$engine" exec "$mobile" ip rule del priority 100
+"$engine" network disconnect "$prefix-2" "$mobile"
+check_path 10.194.1.30
 for peer in "$mobile" "$fixed"; do
     "$engine" exec "$peer" grep -q '^CONNECTED .*RelayedTcp' /state/events
 done
-echo "Same processes exchanged messages over TCP on LAN 2"
+echo "TCP handover and return completed without a restart"

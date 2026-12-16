@@ -18,25 +18,27 @@
 
 - `MeshService::run_loop` backpressures lifecycle `MeshEvent`s via `pending_event` +
   `event_tx` reserve (so `MeshStreamMux` keeps session boundaries); only
-  `MeshEvent::MessageReceived` drops when full.
+  `MeshEvent::MessageReceived` drops when full. Keep observer events ordered in
+  `pending_peer` and let commands and shutdown progress during backpressure.
+- Keep TCP checks per socket. Local writes cannot reset the response deadline.
+  Re-register after reconnect and discard writes for the old registration.
 - Retain `outbound_enrolls` until `EnrollDatagramKind::Reply` passes `enroll_key_check`;
   keep discovery backoff, `O(1)` query lookup, and `canonicalize_socket_addr` relay hints.
 - `MeshStream::poll_flush`/`poll_shutdown` wait until writes send and `FIN` is ACKed;
   reserve sends via `reserve_stream_batch`. Prioritize `immediate_ctrl`, guard
   `peer_rwnd_segs` with `current_ack`, drop post-`FIN` data, keep fast-retransmit
   idempotent (`!needs_send`), and prune closed `peer_waiters`.
-- `DurableStore` (`rust/store.rs`) locks `.store.lock` via `mesh_ffi_try_lock_fd`
-  (`flock(LOCK_EX|LOCK_NB)`) and publishes `.crypto_seed` via `0600` temp -> `write_all` ->
-  `fsync` -> `hard_link` + dir `fsync` (no fallback).
+- Record a zero window only on a sent ACK. Back off probes and bound stalled writes
+  even if the peer keeps replying with a zero window.
+- Lock `.store.lock` and sync the complete seed before publishing without replacement.
+  Prefer anonymous staging on Linux. Protect new Windows files and directories at
+  creation and leave the ACL of an existing external seed directory intact.
 
 ## Known Gaps (Do Not Assume)
 
 - `src/session.c` (`mesh_slot_open`): checks deadline, `mesh_record_decode`, and `cap`
   before `mesh_verify_begin`, **not** `role`/replay (`mesh_replay_commit` is post-AEAD);
   `mesh_node.failures` counts all AEAD attempts (`DEFAULT_VERIFY_HORIZON`).
-- `rust/service.rs`: `observe_path` and `observe_close` still `.await` `peer_tx.send(...)`.
-- `rust/stream.rs`: sets `zero_rwnd_advertised` on `!st.ack_dirty` (even with no ACK sent)
-  and lacks bounded backoff/deadline on responsive `rwnd=0` stalls.
 - `rust/store.rs`: `read_exact_seed_file` only warns on non-`0600` perms; `.pub`/`.meta`/
   `.seq`/`.floor` use plain `fs::read` without `O_NOFOLLOW`.
 
