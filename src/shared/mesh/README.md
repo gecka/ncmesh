@@ -401,9 +401,11 @@ listener, path or bucket. It also checks that the listener requires a
 frame authenticated with the new key and that a confirmed path must
 expire before a different path can replace it. The network can forward
 the frame, so confirmation alone cannot establish the dialer's location.
-The model assumes uncompromised relay keys and abstracts expiry as an
-event. Rust enforces the timers, rejects duplicates and resolves
-simultaneous dials.
+One exception is the listener's own dial before the peer's first frame. If
+both relays dial at once, only the higher ID replaces its own dial, and only
+with a confirmed session, so they cannot both give way. The model assumes
+uncompromised relay keys and abstracts expiry and ID order as events. Rust
+enforces the timers and rejects duplicates.
 
 `proofs/trunk.spthy` models a receive slot in two key generations. It
 checks hop authentication under an explicit key reveal rule, acceptance

@@ -175,8 +175,8 @@ symbolic: | $(BUILD)/tmp
 			$(BUILD)/$$m.symbolic.log || { echo "SYMBOLIC PROOF INCOMPLETE"; exit 1; }; \
 		required=""; witnesses=""; \
 		case "$$m" in \
-			neighbor) required="bound_listener_and_cookie single_context_per_attempt installation_requires_fresh_key_confirmation different_path_requires_expiry"; \
-				witnesses="distinct_relays_authenticate confirmation_can_coexist_with_a_different_live_path confirmed_failover_succeeds_after_expiry" ;; \
+			neighbor) required="bound_listener_and_cookie single_context_per_attempt installation_requires_fresh_key_confirmation different_path_requires_expiry own_dial_yields_only_to_a_confirmed_lower_id simultaneous_dials_never_both_yield"; \
+				witnesses="distinct_relays_authenticate confirmation_can_coexist_with_a_different_live_path confirmed_failover_succeeds_after_expiry own_dial_can_yield_without_expiry" ;; \
 			enroll) required="public_probe_does_not_authorize_another_peer public_id_alone_cannot_enroll private_contact_key_requires_disclosure verified_push_requires_contact invite_enrollment_authenticates_authorized_caller stored_pin_matches_sealed_contact"; \
 				witnesses="honest_invite_enrollment_and_session invite_probe_is_public saved_two_key_contact_can_reconnect" ;; \
 			introduction) required="sealed_introduction_origin introduction_key_secrecy caller_key_confidential_in_introduction caller_encryption_key_confidential private_share_stays_private"; \

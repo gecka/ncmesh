@@ -10,7 +10,11 @@ begin
   possession of the new key, without attesting physical location.
 
   Model one listener handover decision per tracked live slot. The incumbent
-  may be present before the attempt or become live while it is pending.
+  may be present before the attempt or become live while it is pending. It may
+  also be the listener's own dial, which Rust installs on the signed reply and
+  treats as unconfirmed until the peer's first frame. If both relays dial at
+  once, only the higher ID gives up its own unconfirmed dial. Let the network
+  choose when own dials appear, which allows more behavior than Rust.
   Rust handles timeouts, admission limits, replay windows and fragment assembly.
 */
 builtins: signing, hashing
@@ -77,6 +81,31 @@ rule Expire:
   --[ Expired(slot) ]->
   [ Vacant(slot,a,b) ]
 
+rule Track_Own_Dial:
+  [ Fr(~slot), In(<a,b,old>) ]
+  --[ OwnDial(~slot,a,b,old) ]->
+  [ Dialed(~slot,a,b,old) ]
+
+// The peer's first frame makes the dial an ordinary live session.
+rule Confirm_Own_Dial:
+  [ Dialed(slot,a,b,old) ]
+  --[ Incumbent(slot,a,b,old) ]->
+  [ Live(slot,a,b,old) ]
+
+rule Expire_Own_Dial:
+  [ Dialed(slot,a,b,old) ]
+  --[ Expired(slot) ]->
+  [ Vacant(slot,a,b) ]
+
+rule Yield_Own_Dial:
+  [ Dialed(slot,a,b,old), Candidate(a,b,path,n,rn) ]
+  --[ LowerID(a,b), Yielded(slot,a,b), Installed(slot,a,b,path,n,rn) ]->
+  []
+
+// IDs have a strict order.
+restriction lower_id_is_asymmetric:
+  "All a b #i #j. LowerID(a,b)@i & LowerID(b,a)@j ==> F"
+
 rule Rekey_In_Place:
   [ Live(slot,a,b,path), Candidate(a,b,path,n,rn) ]
   --[ Installed(slot,a,b,path,n,rn) ]->
@@ -122,5 +151,21 @@ lemma confirmed_failover_succeeds_after_expiry:
   "Ex slot a b old p n r #j #i.
      Incumbent(slot,a,b,old)@j & Installed(slot,a,b,p,n,r)@i &
      not (old = p) & not (a = b)"
+
+lemma own_dial_yields_only_to_a_confirmed_lower_id:
+  "All slot a b old p n r #j #i.
+     OwnDial(slot,a,b,old)@j & Installed(slot,a,b,p,n,r)@i & not (old = p) ==>
+       (Ex #k. Expired(slot)@k & j < k & k < i) |
+       (LowerID(a,b)@i & not (Ex #k. Incumbent(slot,a,b,old)@k) &
+        (Ex #c. Confirmed(a,b,p,n,r)@c & c < i))"
+
+lemma simultaneous_dials_never_both_yield:
+  "All s t a b #i #j. Yielded(s,a,b)@i & Yielded(t,b,a)@j ==> F"
+
+lemma own_dial_can_yield_without_expiry:
+  exists-trace
+  "Ex slot a b old p n r #j #i.
+     OwnDial(slot,a,b,old)@j & Installed(slot,a,b,p,n,r)@i &
+     not (old = p) & not (a = b) & not (Ex #k. Expired(slot)@k)"
 
 end
