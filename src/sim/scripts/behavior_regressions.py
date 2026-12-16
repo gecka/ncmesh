@@ -18,6 +18,7 @@ CASES = {
         SERVICE + "stalled_events_preserve_lifecycle_and_command_progress",
         SERVICE + "stalled_observer_orders_closes_without_blocking_commands",
         SERVICE + "stalled_observer_does_not_stop_a_second_peer",
+        SERVICE + "observer_overflow_ends_an_ordered_prefix_without_stopping_service",
         STREAM + "peer_events_survive_a_full_raw_message_queue",
     ],
     ("discovery", 8): [

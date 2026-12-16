@@ -19,7 +19,8 @@
 - `MeshService::run_loop` backpressures lifecycle `MeshEvent`s via `pending_event` +
   `event_tx` reserve (so `MeshStreamMux` keeps session boundaries); only
   `MeshEvent::MessageReceived` drops when full. Keep observer events ordered in
-  `pending_peer` and let commands and shutdown progress during backpressure.
+  `pending_peer`. Bound the observer backlog and terminate a lagged feed after
+  its ordered prefix. Keep packet intake and probes independent of the observer.
 - Keep TCP checks per socket. Local writes cannot reset the response deadline.
   Re-register after reconnect and discard writes for the old registration.
 - Retain `outbound_enrolls` until `EnrollDatagramKind::Reply` passes `enroll_key_check`;

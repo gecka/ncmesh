@@ -1,6 +1,7 @@
 package ncmesh
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -157,6 +158,8 @@ type Conn struct {
 	open, closed, writeClosed, eof           bool
 	err                                      error
 	sendNext, recvNext, peerACK, peerWindow  uint32
+	windowSession                            []byte
+	nextWindowRecord                         uint64
 	sent                                     map[uint32]*segment
 	reorder                                  map[uint32]*w.Stream
 	queue                                    [][]byte
@@ -448,16 +451,25 @@ func (s *Conn) tick(now time.Time) {
 
 // Apply cumulative ACKs and the 64 SACK bits. Retransmitted segments do not
 // yield an unambiguous RTT measurement.
-func (s *Conn) acknowledge(v *w.Stream) {
+func (s *Conn) acknowledge(v *w.Stream, source *session, number uint64) {
 	if v.AckNext < s.peerACK || v.AckNext > s.sendNext {
 		return
 	}
 	now := time.Now()
-	if v.AckNext > s.peerACK || s.peerWindow == 0 {
+	if v.AckNext > s.peerACK {
 		s.lastProgress = now
 	}
 	s.peerACK = v.AckNext
-	s.peerWindow = v.Window
+	// A stale advertisement can still carry useful ACKs or data. Track the
+	// newest window per stream, with record numbering restarting on rekey.
+	if source == s.p.current && (number >= s.nextWindowRecord || !bytes.Equal(source.sid, s.windowSession)) {
+		if s.peerWindow == 0 && v.Window > 0 {
+			s.lastProgress = now
+		}
+		s.windowSession = source.sid
+		s.nextWindowRecord = number + 1
+		s.peerWindow = v.Window
+	}
 	highest := v.AckNext
 	var sample time.Duration
 	var sampled uint32
@@ -492,7 +504,7 @@ func (s *Conn) acknowledge(v *w.Stream) {
 	s.e.signal()
 }
 
-func (e *Endpoint) receiveSegment(p *peer, v *w.Stream) {
+func (e *Endpoint) receiveSegment(p *peer, v *w.Stream, source *session, number uint64) {
 	id := v.StreamId
 	s := p.streams[id]
 	if s == nil {
@@ -545,7 +557,7 @@ func (e *Endpoint) receiveSegment(p *peer, v *w.Stream) {
 			e.signal()
 		}
 	}
-	s.acknowledge(v)
+	s.acknowledge(v, source, number)
 	if v.Flags == ack|probe {
 		s.send(ack, s.sendNext, nil)
 	}

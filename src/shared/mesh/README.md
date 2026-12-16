@@ -152,13 +152,18 @@ write half's FIN. The peer application may still have unread bytes.
 Keep the mux running until shutdown completes. If a peer keeps advertising
 a zero receive window without accepting queued bytes, the stream times
 out after about 30 seconds. Probe replies alone do not extend the wait.
+Rust and Go use authenticated record order for receive window updates on
+each stream. Delayed data can still fill a gap without changing a newer window.
 
 Hosts that log connections can call `MeshService::start_observed`. It
 returns the handle, ordinary events, peer events and worker. Give the
 ordinary events to the stream mux. Drain peer events independently, even
-while waiting on handle commands. A full peer queue pauses packet intake
-and path probes. Handle commands and shutdown remain available.
-Drop the receiver to stop observing.
+while waiting on handle commands. A slow observer does not pause packet
+intake or path probes. The observer channel and its backlog each hold 512
+events. If both fill, the observer receives the queued events in order and
+then reaches EOF. Use `MeshHandle::all_statuses` to refresh current state.
+Drop the receiver to stop observing. The ordinary event receiver still
+needs to drain session changes so the mux can preserve connection boundaries.
 
 `PeerEvent::Active` captures the selected path at connection, migration
 and any change to the reported hops. It also reports the first authenticated

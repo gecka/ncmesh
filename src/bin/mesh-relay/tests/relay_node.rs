@@ -1435,7 +1435,10 @@ async fn faster_two_relay_route_replaces_a_live_direct_path() {
         .unwrap();
     tokio::time::timeout(timeout, async {
         while let Some(event) = events_b.recv().await {
-            if let MeshEvent::MessageReceived { peer_id, payload } = event {
+            if let MeshEvent::MessageReceived {
+                peer_id, payload, ..
+            } = event
+            {
                 assert_eq!(peer_id, pk_a.node_id());
                 assert_eq!(payload, b"over the faster route");
                 return;

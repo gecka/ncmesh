@@ -584,7 +584,7 @@ async fn main() -> Result<()> {
                                 println!("MIGRATED peer={peer_id} transport={transport:?}");
                                 let _ = io::stdout().flush();
                             }
-                            MeshEvent::MessageReceived { peer_id, payload } => {
+                            MeshEvent::MessageReceived { peer_id, payload, .. } => {
                                 let text = String::from_utf8_lossy(&payload);
                                 println!("MESSAGE peer={peer_id} len={} text={text:?}", payload.len());
                                 let _ = io::stdout().flush();

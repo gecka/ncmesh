@@ -638,6 +638,7 @@ struct StreamEntry {
     snd_nxt: u32,
     rcv_nxt: u32,
     peer_rwnd_segs: u32,
+    window_order: Option<(u64, u64)>,
     cwnd_segs: u32,
     srtt_ms: u64,
     rto_ms: u64,
@@ -911,6 +912,7 @@ impl MuxWorker {
                     snd_nxt: 1,
                     rcv_nxt: 0,
                     peer_rwnd_segs: MAX_WINDOW_SEGS,
+                    window_order: None,
                     cwnd_segs: INITIAL_CWND_SEGS,
                     srtt_ms: 0,
                     rto_ms: INITIAL_RTO_MS,
@@ -965,10 +967,14 @@ impl MuxWorker {
                 let _ = self.pass_tx.try_send(ev);
                 self.abort_peer_streams(pid, io::ErrorKind::ConnectionReset);
             }
-            MeshEvent::MessageReceived { peer_id, payload } => {
+            MeshEvent::MessageReceived {
+                peer_id,
+                payload,
+                record_order,
+            } => {
                 if is_stream_packet(payload) {
                     if let Some(seg) = WireSegment::decode(payload) {
-                        self.on_wire_segment(*peer_id, seg);
+                        self.on_wire_segment(*peer_id, seg, *record_order);
                     }
                 } else {
                     let _ = self.pass_tx.try_send(ev);
@@ -999,7 +1005,12 @@ impl MuxWorker {
         ));
     }
 
-    fn on_wire_segment(&mut self, peer_id: NodeId, seg: WireSegment) {
+    fn on_wire_segment(
+        &mut self,
+        peer_id: NodeId,
+        seg: WireSegment,
+        record_order: Option<(u64, u64)>,
+    ) {
         let now = self.now_ms();
         let key = (peer_id, seg.stream_id);
 
@@ -1110,6 +1121,7 @@ impl MuxWorker {
                     snd_nxt: 1,
                     rcv_nxt: 1, // SYN consumed seq 0
                     peer_rwnd_segs: seg.rwnd_segs.min(MAX_WINDOW_SEGS),
+                    window_order: record_order,
                     cwnd_segs: INITIAL_CWND_SEGS,
                     srtt_ms: 0,
                     rto_ms: INITIAL_RTO_MS,
@@ -1169,12 +1181,16 @@ impl MuxWorker {
                 // A reordered DATA frame can still carry useful receive bytes.
                 let current_ack =
                     seg.flags & FLAG_ACK != 0 && (st.snd_una..=st.snd_nxt).contains(&seg.ack_next);
-                if current_ack {
+                if current_ack && seg.ack_next > st.snd_una {
+                    st.stalled_since = None;
+                }
+                // Compare within this stream. A late segment can acknowledge bytes
+                // or fill a receive gap without superseding a newer advertisement.
+                if current_ack && record_order > st.window_order {
+                    st.window_order = record_order;
                     st.peer_rwnd_segs = seg.rwnd_segs.min(MAX_WINDOW_SEGS);
-                    if st.peer_rwnd_segs > 0 || seg.ack_next > st.snd_una {
-                        st.stalled_since = None;
-                    }
                     if st.peer_rwnd_segs > 0 {
+                        st.stalled_since = None;
                         st.probe_delay_ms = WIN_PROBE_INTERVAL_MS;
                     }
                 }
@@ -2414,6 +2430,13 @@ mod tests {
                 assert_eq!(stream.read_u8().await.unwrap(), seq as u8);
                 assert_eq!(m.streams[&key].peer_rwnd_segs, newer);
             }
+            let (generation, number) = m.streams[&key].window_order.unwrap();
+            segment.rwnd_segs = 3;
+            m.on_wire_segment(peer_id, segment.clone(), Some((generation + 1, 0)));
+            segment.rwnd_segs = 0;
+            m.on_wire_segment(peer_id, segment.clone(), Some((generation, number + 1)));
+            m.on_wire_segment(peer_id, segment, None);
+            assert_eq!(m.streams[&key].peer_rwnd_segs, 3);
         })
         .await
         .expect("timed out while checking equal ACKs");
@@ -2462,7 +2485,8 @@ mod tests {
             rwnd_segs: 64,
             payload: vec![],
         };
-        m.on_wire_segment(peer_id, seg.clone());
+        let mut orders = (0..).map(|number| (1, number));
+        m.on_wire_segment(peer_id, seg.clone(), orders.next());
         let mut writer = rx.try_recv().unwrap().unwrap();
         tokio::time::sleep(Duration::from_millis(5)).await;
         writer
@@ -2476,7 +2500,7 @@ mod tests {
         seg.seq = 1;
         seg.sack_bits = 4;
         for _ in 0..4 {
-            m.on_wire_segment(peer_id, seg.clone());
+            m.on_wire_segment(peer_id, seg.clone(), orders.next());
         }
         let st = &m.streams[&key];
         assert_eq!(st.tx_inflight[&1].retransmits, 0);
@@ -2486,33 +2510,33 @@ mod tests {
         assert_eq!(m.streams[&key].tx_inflight[&1].retransmits, 1);
         seg.sack_bits = 0;
         seg.ack_next = 7;
-        m.on_wire_segment(peer_id, seg.clone());
+        m.on_wire_segment(peer_id, seg.clone(), orders.next());
         seg.ack_next = 3;
         seg.rwnd_segs = 0;
-        m.on_wire_segment(peer_id, seg.clone());
+        m.on_wire_segment(peer_id, seg.clone(), orders.next());
         assert_eq!(m.streams[&key].peer_rwnd_segs, 64);
         seg.ack_next = 7;
-        m.on_wire_segment(peer_id, seg.clone());
+        m.on_wire_segment(peer_id, seg.clone(), orders.next());
         assert_eq!(m.streams[&key].peer_rwnd_segs, 0);
         seg.ack_next = 7;
         seg.rwnd_segs = 64;
         seg.flags = FLAG_DATA | FLAG_ACK;
         seg.seq = 4;
         seg.payload = vec![3];
-        m.on_wire_segment(peer_id, seg.clone());
+        m.on_wire_segment(peer_id, seg.clone(), orders.next());
         assert_eq!(m.streams[&key].ooo_bytes, 1);
         seg.flags = FLAG_FIN | FLAG_ACK;
         seg.seq = 3;
         seg.payload.clear();
-        m.on_wire_segment(peer_id, seg.clone());
+        m.on_wire_segment(peer_id, seg.clone(), orders.next());
         assert_eq!(m.streams[&key].ooo_bytes, 0);
         seg.seq = 1;
-        m.on_wire_segment(peer_id, seg.clone());
+        m.on_wire_segment(peer_id, seg.clone(), orders.next());
         assert_eq!(writer.read(&mut [0; 1]).await.unwrap(), 0);
         seg.seq += 1;
         seg.flags = FLAG_DATA | FLAG_ACK;
         seg.payload = vec![1];
-        m.on_wire_segment(peer_id, seg.clone());
+        m.on_wire_segment(peer_id, seg.clone(), orders.next());
         assert_eq!(writer.read(&mut [0; 1]).await.unwrap(), 0);
         assert_eq!(m.streams[&key].peer_rwnd_segs, 64);
         // No await while filling the command queue on this single-thread runtime.
@@ -2538,7 +2562,7 @@ mod tests {
         seg.flags = FLAG_ACK;
         seg.payload.clear();
         seg.rwnd_segs = 0;
-        m.on_wire_segment(peer_id, seg.clone());
+        m.on_wire_segment(peer_id, seg.clone(), orders.next());
         writer.write_all(&[1]).await.unwrap();
         m.flush_all();
         assert!(m.streams[&key].tx_inflight.is_empty());
@@ -2548,12 +2572,12 @@ mod tests {
         assert_eq!(m.streams[&key].probe_delay_ms, 2 * WIN_PROBE_INTERVAL_MS);
         m.flush_all();
         h.clock().advance_by_ms(MAX_UNACKED_STALL_MS / 2);
-        m.on_wire_segment(peer_id, seg.clone());
+        m.on_wire_segment(peer_id, seg.clone(), orders.next());
         m.on_tick();
         assert!(m.streams.contains_key(&key));
         // Leave the probe queued, as if the service were still busy.
         h.clock().advance_by_ms(MAX_UNACKED_STALL_MS / 2);
-        m.on_wire_segment(peer_id, seg);
+        m.on_wire_segment(peer_id, seg, orders.next());
         m.on_tick();
         assert!(!m.streams.contains_key(&key));
         assert_eq!(m.immediate_ctrl.len(), 1);

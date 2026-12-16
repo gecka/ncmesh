@@ -115,6 +115,9 @@ pub enum MeshEvent {
     MessageReceived {
         peer_id: NodeId,
         payload: Vec<u8>,
+        /// Authenticated (session sequence, record number) for the completing
+        /// record. Retired sessions can deliver data but cannot update flow control.
+        record_order: Option<(u64, u64)>,
     },
     PeerClosed {
         peer_id: NodeId,
@@ -1338,6 +1341,7 @@ pub struct MeshService {
     pending_event: Option<MeshEvent>,
     peer_tx: Option<mpsc::Sender<PeerEvent>>,
     pending_peer: VecDeque<PeerEvent>,
+    observer_lagged: bool,
 }
 
 impl MeshService {
@@ -1359,9 +1363,10 @@ impl MeshService {
     /// journals connections. Unlike the mux's best-effort pass-through
     /// queue, raw messages cannot displace a close or a path change here.
     ///
-    /// Drain both receivers independently of handle commands. If the bounded
-    /// peer queue fills, packet reads pause. Handle commands stay available. Drop its receiver to
-    /// stop observing. Use [MeshHandle::all_statuses] for a current snapshot.
+    /// Drain both receivers independently. A stalled observer never blocks packet
+    /// reads. If both bounded queues fill, the feed ends after its ordered prefix.
+    /// Use [MeshHandle::all_statuses] to resynchronize after early EOF. Dropping
+    /// the receiver stops observation without stopping the service.
     pub async fn start_observed(
         config: MeshServiceConfig,
     ) -> io::Result<(
@@ -1371,7 +1376,7 @@ impl MeshService {
         tokio::task::JoinHandle<()>,
     )> {
         let (handle, events, mut service) = Self::prepare(config).await?;
-        let (tx, rx) = mpsc::channel(512);
+        let (tx, rx) = mpsc::channel(settings::peer_event_capacity());
         service.peer_tx = Some(tx);
         Ok((handle, events, rx, tokio::spawn(service.run_loop())))
     }
@@ -1648,6 +1653,7 @@ impl MeshService {
             pending_event: None,
             peer_tx: None,
             pending_peer: VecDeque::new(),
+            observer_lagged: false,
         };
         let initial_peer_tcp: Vec<SocketAddr> = svc
             .peers
@@ -2137,8 +2143,20 @@ impl MeshService {
 
     fn observe(&mut self, event: PeerEvent) {
         let Some(tx) = &self.peer_tx else { return };
-        // With reads paused the only possible additions are local closes,
-        // at most one per live session. Never overtake an earlier event.
+        if self.observer_lagged {
+            return;
+        }
+        // Never skip an event and then resume as if the journal were complete.
+        // On sustained overflow, finish the ordered prefix and close only this feed.
+        if self.pending_peer.len() == settings::peer_event_capacity() {
+            if let Ok(permit) = tx.try_reserve() {
+                permit.send(self.pending_peer.pop_front().unwrap());
+            } else {
+                self.observer_lagged = true;
+                warn!("peer observer backlog full, ending observation");
+                return;
+            }
+        }
         if !self.pending_peer.is_empty() {
             self.pending_peer.push_back(event);
         } else if let Err(mpsc::error::TrySendError::Full(event)) = tx.try_send(event) {
@@ -2157,7 +2175,7 @@ impl MeshService {
     }
 
     fn intake_paused(&self) -> bool {
-        self.pending_event.is_some() || !self.pending_peer.is_empty()
+        self.pending_event.is_some()
     }
 
     fn emit_event(&mut self, ev: MeshEvent) {
@@ -3906,6 +3924,9 @@ impl MeshService {
                         self.emit_event(MeshEvent::MessageReceived {
                             peer_id: pid,
                             payload: msg,
+                            record_order: outcome
+                                .on_current_session
+                                .then_some((self.hub.links[idx].session.activated, pkt_num)),
                         });
                     }
                 }
@@ -4125,9 +4146,13 @@ impl MeshService {
 
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let events = self.event_tx.clone();
-        let observer = self.peer_tx.clone();
+        let mut observer = self.peer_tx.clone();
         let mut udp_retry = None;
         loop {
+            if self.observer_lagged && self.pending_peer.is_empty() {
+                self.peer_tx = None;
+                observer = None;
+            }
             let sock = Arc::clone(&self.socket);
             let reading = !self.intake_paused();
             tokio::select! {
@@ -4153,7 +4178,10 @@ impl MeshService {
                 permit = async { observer.as_ref().unwrap().reserve().await }, if !self.pending_peer.is_empty() => {
                     match permit {
                         Ok(permit) => { permit.send(self.pending_peer.pop_front().unwrap()); }
-                        Err(_) => self.pending_peer.clear(),
+                        Err(_) => {
+                            self.pending_peer.clear();
+                            self.observer_lagged = true;
+                        }
                     }
                 }
                 changed = self.dns.refresh(), if reading => {
@@ -4297,6 +4325,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn observer_overflow_ends_an_ordered_prefix_without_stopping_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        let (handle, _events, mut service) = MeshService::prepare(cfg).await.unwrap();
+        let (tx, mut observer) = mpsc::channel(1);
+        service.peer_tx = Some(tx);
+        let id = handle.local_node_id();
+        let limit = settings::peer_event_capacity();
+        for n in 0..limit + 3 {
+            service.observe_close(id, Some(n as u8));
+        }
+        assert_eq!(service.pending_peer.len(), limit);
+        assert!(!service.intake_paused());
+        let task = tokio::spawn(service.run_loop());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for n in 0..=limit {
+                assert!(matches!(observer.recv().await, Some(PeerEvent::Closed { peer_code: Some(code), .. }) if code == n as u8));
+            }
+            assert!(observer.recv().await.is_none());
+            assert!(handle.all_statuses().await.is_empty());
+            handle.shutdown().await;
+            task.await.unwrap();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn stalled_observer_does_not_stop_a_second_peer() {
         let dir = tempfile::tempdir().unwrap();
         let config =
@@ -4342,6 +4396,7 @@ mod tests {
         let data = MeshEvent::MessageReceived {
             peer_id,
             payload: vec![1],
+            record_order: None,
         };
         let close = MeshEvent::PeerClosed { peer_id, reason: 7 };
         for _ in 0..=events.max_capacity() {

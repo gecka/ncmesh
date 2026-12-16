@@ -1,6 +1,11 @@
 //! Transport settings shared by the client and its socket workers.
 use std::time::Duration;
 
+// The optional observer has one channel and one equally bounded overflow queue.
+pub(crate) const fn peer_event_capacity() -> usize {
+    512
+}
+
 pub(crate) struct TcpRelay;
 
 impl TcpRelay {

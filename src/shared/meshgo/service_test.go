@@ -569,7 +569,7 @@ func delayedUDP(t *testing.T, server string) string {
 
 func TestEqualACKRecordOrder(t *testing.T) {
 	e := &Endpoint{changed: make(chan struct{})}
-	p := &peer{current: &session{}, streams: make(map[uint64]*Conn)}
+	p := &peer{current: &session{sid: []byte{1}}, streams: make(map[uint64]*Conn)}
 	c := e.newConn(p, 1, 1, true)
 	c.open = true
 	receive := func(s *session, number uint64, advertised uint32) {
@@ -588,7 +588,7 @@ func TestEqualACKRecordOrder(t *testing.T) {
 		t.Error("old ACK closed a newer open window")
 	}
 	old := p.current
-	p.current = &session{}
+	p.current = &session{sid: []byte{2}}
 	receive(p.current, 0, 3)
 	receive(old, 14, 0)
 	if c.peerWindow != 3 {

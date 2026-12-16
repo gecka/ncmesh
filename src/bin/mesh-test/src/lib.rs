@@ -140,7 +140,9 @@ async fn recv_message_from(
             .await
             .context("timeout waiting on event channel")?
             .ok_or_else(|| anyhow!("event channel closed unexpectedly"))?;
-        if let MeshEvent::MessageReceived { peer_id, payload } = ev
+        if let MeshEvent::MessageReceived {
+            peer_id, payload, ..
+        } = ev
             && peer_id == expected_peer
         {
             return Ok(payload);
