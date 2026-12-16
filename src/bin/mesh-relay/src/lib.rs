@@ -121,9 +121,11 @@ pub struct AtomicRelayStats {
     pub trunk_forwards_sent: AtomicU64,
     pub rejected: AtomicU64,
     pub send_errors: AtomicU64,
+    /// Sampled during maintenance, periodic reporting and shutdown.
     pub active_circuits: AtomicU64,
     pub active_tcp_conns: AtomicU64,
     pub active_peer_relays: AtomicU64,
+    /// Sampled during maintenance, periodic reporting and shutdown.
     pub active_bridges: AtomicU64,
 }
 
@@ -862,9 +864,6 @@ impl RelayServer {
             self.federation.active_neighbor_count() as u64,
             Ordering::Relaxed,
         );
-        self.stats
-            .active_bridges
-            .store(self.bridges.active_count(now_ms) as u64, Ordering::Relaxed);
     }
 
     async fn complete_ready_bind_lookups(&mut self, newly_resolved: &[NodeId], now_ms: u64) {
@@ -1157,9 +1156,6 @@ impl RelayServer {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        self.stats
-            .active_circuits
-            .store(self.state.active_circuits(now) as u64, Ordering::Relaxed);
 
         let Ok(decoded_dst) = dst_path.decode() else {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);
@@ -1250,13 +1246,23 @@ impl RelayServer {
     async fn on_federation_tick(&mut self) {
         let now = self.now_ms();
         self.bridges.prune(now);
-        self.live_clients = if self.federation.active_neighbor_count() == 0 {
-            Vec::new()
+        // Reuse the maintenance snapshots. Counting tables on each packet
+        // would make even a cached bridge hit linear in the relay size.
+        self.stats
+            .active_bridges
+            .store(self.bridges.retained_count() as u64, Ordering::Relaxed);
+        let circuits = if self.federation.active_neighbor_count() == 0 {
+            self.live_clients.clear();
+            self.state.active_circuits(now)
         } else {
-            self.collect_live_local_clients(now)
+            self.live_clients = self.collect_live_local_clients(now);
+            self.live_clients
+                .sort_unstable_by_key(|(id, slot, _)| (id.0, *slot));
+            self.live_clients.len()
         };
-        self.live_clients
-            .sort_unstable_by_key(|(id, slot, _)| (id.0, *slot));
+        self.stats
+            .active_circuits
+            .store(circuits as u64, Ordering::Relaxed);
         self.federation.on_tick(&self.live_clients, now);
         self.trunk_budgets
             .retain(|id, _| self.federation.has_neighbor(id));
@@ -1569,10 +1575,49 @@ impl RelayServer {
 }
 
 #[cfg(test)]
-mod tcp_tests {
+mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
     use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn table_counts_refresh_on_maintenance_even_with_logging_disabled() {
+        let mut server = RelayServer::bind(RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            stats_interval: Duration::ZERO,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let now = server.now_ms();
+        server
+            .bridges
+            .get_or_insert([1; 8], 1, None, now, |_| false)
+            .unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = client.local_addr().unwrap();
+        let path = server.sockets[0].encode_client_path(addr).unwrap();
+        let mut buf = [0; UDP_CAP];
+        let id = NodeId([1; 48]);
+        let nonce = [2; 16];
+        let mut hello = [0; ncmesh::RELAY_HELLO_SIZE];
+        ncmesh::relay_hello_encode(&id, &nonce, &mut hello);
+        let (n, _) = server.state.receive(&hello, &path, &mut buf, now).unwrap();
+        let mut bind = [0; ncmesh::RELAY_BIND_SIZE];
+        ncmesh::relay_bind_encode(&buf[..n], &id, &nonce, &NodeId::ZERO, &mut bind).unwrap();
+        server
+            .handle_datagram(ListenerRef::Udp(0), addr, &bind, &mut buf)
+            .await;
+
+        // BIND also flushes the federation outbox. Neither operation should
+        // recount an entire table just to refresh a gauge.
+        let stats = server.stats.snapshot();
+        assert_eq!(stats.peers_sent, 1);
+        assert_eq!((stats.active_circuits, stats.active_bridges), (0, 0));
+        server.on_federation_tick().await;
+        let stats = server.stats.snapshot();
+        assert_eq!((stats.active_circuits, stats.active_bridges), (1, 1));
+    }
 
     #[tokio::test]
     async fn writer_error_closes_reader_and_releases_permits() {

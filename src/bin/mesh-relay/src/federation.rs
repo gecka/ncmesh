@@ -492,6 +492,11 @@ impl BridgeTable {
         Some(*entry)
     }
 
+    /// Exact at the instant used for the most recent prune.
+    pub(super) fn retained_count(&self) -> usize {
+        self.by_vcid.len()
+    }
+
     pub fn active_count(&self, now_ms: u64) -> usize {
         self.by_vcid
             .values()
