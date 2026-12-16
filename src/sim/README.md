@@ -78,23 +78,12 @@ bindings, sanitizers and symbolic protocol properties separately.
 
 ### Adding a regression
 
-1. Write a deterministic Rust or Go test. Add one line to
-   [regressions.txt](scripts/regressions.txt) with the issue number, group,
-   test binary and exact test name, separated by whitespace. Put follow-ups
-   next to the original case. A new group needs a unique name and issue number.
-2. Record the current upstream `main` and PR revisions. In a separate checkout
-   of `main`, apply only the tests, their fixtures and the simulator runner.
-   Keep the production code from each revision. Use the same runtime image
-   and compare the output of `--list` before running both selections.
-3. Check each failure against the expected behavior. A build error, missing
-   test or different assertion cannot demonstrate a fix. Report any test
-   adaptations for earlier APIs and keep cases exclusive to one revision
-   separate from the comparison. If a fix already landed on `main`, use its
-   parent for a separate historical check.
-4. Run `make test-sim` on the PR for all groups, library tests and handover.
-   Cases passing on both revisions provide related coverage.
+Add a line to [regressions.txt](scripts/regressions.txt) with the issue number,
+group, test binary and exact test name, separated by whitespace. Use the
+existing group for related tests. Each new group needs a unique name and issue
+number.
 
-For example, to review the observer and receive window groups together, run
+To list and run the observer and receive window tests together, use
 
 ```sh
 SIM_CASES=7,flow-control ./src/sim/run_isolated.sh --list
