@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -48,7 +49,7 @@ func openNoFollow(path string, flags int) (*os.File, error) {
 	return os.NewFile(uintptr(h), path), nil
 }
 
-func publishNoReplace(from, to string) error {
+func publishNoReplace(from, to string, _ bool) error {
 	oldPath, err := windows.UTF16PtrFromString(from)
 	if err != nil {
 		return err
@@ -129,4 +130,17 @@ func ensureDir(dir string, kind directoryKind) error {
 func createPrivateTemp(dir string) (*os.File, error) {
 	name := filepath.Join(dir, ".mesh-"+hex.EncodeToString(random(16))+".tmp")
 	return openNoFollow(name, os.O_CREATE|os.O_EXCL|os.O_RDWR)
+}
+
+// Directories cannot be locked here, so clean up only clearly abandoned files.
+func lockSeedDir(string, int) (unlock func(), locked bool) { return func() {}, false }
+
+func removeStaleSeeds(dir string) {
+	removeStaged(dir, func(name string) bool {
+		if !stagedSeed.MatchString(name) {
+			return false
+		}
+		info, err := os.Lstat(filepath.Join(dir, name))
+		return err == nil && time.Since(info.ModTime()) > staleSeedAge()
+	})
 }

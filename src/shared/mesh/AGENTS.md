@@ -32,7 +32,10 @@
 - Record a zero window only on a sent ACK. Back off probes and bound stalled writes
   even if the peer keeps replying with a zero window.
 - Lock `.store.lock` and sync the complete seed before publishing without replacement.
-  Prefer anonymous staging on Linux. On Windows protect new state at creation and
+  Prefer anonymous staging on Linux. Hold the seed directory lock while a named seed
+  staging file exists. Without exclusive rename or hard links, rename only under that lock.
+  Remove interrupted seed files under the same lock, and other state files under
+  `.store.lock`. Keep the staging names in step with `src/shared/meshgo`. On Windows protect new state at creation and
   restore the private DACL on the state root and `peers` through validated directory
   handles. Preserve the ACL of any existing external seed directory.
 

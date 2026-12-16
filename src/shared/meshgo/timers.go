@@ -61,3 +61,9 @@ func (t Timers) discoveryDelay(previous time.Duration) time.Duration {
 	}
 	return min(limit, max(fast, 2*previous))
 }
+
+// How long a seed creator waits for another one, and when Windows, which
+// cannot lock a directory, treats a staging file as abandoned.
+func seedLockAttempts() int        { return 200 }
+func seedLockRetry() time.Duration { return 10 * time.Millisecond }
+func staleSeedAge() time.Duration  { return time.Minute }

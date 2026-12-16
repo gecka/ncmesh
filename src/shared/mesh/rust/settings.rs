@@ -1,9 +1,30 @@
-//! Transport settings shared by the client and its socket workers.
+//! Transport and storage settings.
 use std::time::Duration;
 
 // The optional observer has one channel and one equally bounded overflow queue.
 pub(crate) const fn peer_event_capacity() -> usize {
     512
+}
+
+pub(crate) struct SeedStore;
+
+impl SeedStore {
+    /// With `lock_retry`, how long a creator waits for another one.
+    #[cfg(unix)]
+    pub(crate) const fn lock_attempts() -> u32 {
+        200
+    }
+
+    #[cfg(unix)]
+    pub(crate) const fn lock_retry() -> Duration {
+        Duration::from_millis(10)
+    }
+
+    /// Windows cannot lock a directory. Clean up only clearly abandoned files.
+    #[cfg(not(unix))]
+    pub(crate) const fn stale_age() -> Duration {
+        Duration::from_secs(60)
+    }
 }
 
 pub(crate) struct TcpRelay;

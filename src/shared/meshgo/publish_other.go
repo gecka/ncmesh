@@ -2,6 +2,6 @@
 
 package ncmesh
 
-import "os"
+import "golang.org/x/sys/unix"
 
-func publishNoReplace(from, to string) error { return os.Link(from, to) }
+func renameNoReplace(string, string) error { return unix.ENOSYS }

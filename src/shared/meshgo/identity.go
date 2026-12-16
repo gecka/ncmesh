@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
@@ -133,6 +134,11 @@ func openStore(dir, seedDir string) (*store, credentials, error) {
 		f.Close()
 		return nil, zero, fmt.Errorf("lock Mesh state: %w", err)
 	}
+	// The store lock excludes every other writer of these directories. Other
+	// stores may still stage a shared seed here, so leave those files.
+	for _, d := range []string{dir, filepath.Join(dir, "peers")} {
+		removeStaged(d, func(name string) bool { return stagedFile.MatchString(name) && !stagedSeed.MatchString(name) })
+	}
 	s := &store{dir, f}
 	if seedDir == "" {
 		seedDir = dir
@@ -143,6 +149,7 @@ func openStore(dir, seedDir string) (*store, credentials, error) {
 			return nil, zero, err
 		}
 	}
+	removeStaleSeeds(seedDir)
 	seed, err := loadSeed(filepath.Join(seedDir, ".crypto_seed"), dir)
 	if err != nil {
 		f.Close()
@@ -206,6 +213,29 @@ func loadSeed(path, stateDir string) ([]byte, error) {
 	return seed, nil
 }
 
+// Staging names used by this package and DurableStore. Both use the same one
+// for seeds, so either can clean up after the other.
+var (
+	stagedFile = regexp.MustCompile(`^\.(mesh-[0-9a-fA-F]+|.+\.[0-9a-fA-F]{16})\.tmp$`)
+	stagedSeed = regexp.MustCompile(`^\.\.crypto_seed\.[0-9a-fA-F]{16}\.tmp$`)
+)
+
+// Remove files left by a crash. The caller must know that no live writer owns
+// a match. Failure is harmless and must not stop the store from opening.
+func removeStaged(dir string, stale func(string) bool) {
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if e.Type().IsRegular() && stale(e.Name()) {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+func createSeedTemp(dir string) (*os.File, error) {
+	name := filepath.Join(dir, "..crypto_seed."+hex.EncodeToString(random(8))+".tmp")
+	return openNoFollow(name, os.O_CREATE|os.O_EXCL|os.O_RDWR)
+}
+
 // Publish only a complete file. Another store sharing this directory may
 // already have won, in which case every caller loads the winning seed.
 func publishSeed(path string) error {
@@ -214,8 +244,16 @@ func publishSeed(path string) error {
 	if handled, err := publishUnnamed(path, root); handled {
 		return err
 	}
+	return stageSeed(path, root, publishNoReplace)
+}
+
+// Hold the directory lock while the named file exists, so that cleanup by
+// another store cannot remove it before publication.
+func stageSeed(path string, root []byte, publish func(from, to string, locked bool) error) error {
 	dir := filepath.Dir(path)
-	f, err := createPrivateTemp(dir)
+	unlock, locked := lockSeedDir(dir, seedLockAttempts())
+	defer unlock()
+	f, err := createSeedTemp(dir)
 	if err != nil {
 		return err
 	}
@@ -230,7 +268,7 @@ func publishSeed(path string) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if err = publishNoReplace(f.Name(), path); err != nil {
+	if err = publish(f.Name(), path, locked); err != nil {
 		return err
 	}
 	if err = os.Remove(f.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {

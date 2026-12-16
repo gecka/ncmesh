@@ -57,6 +57,10 @@
 12 storage ncmesh store::tests::seed_publication_preserves_the_winner_and_shared_directory
 12 storage meshgo-tests TestOwnedStoreDirectoriesRejectSymlinks
 12 storage meshgo-tests TestExistingSeedAndSharedDirectoryArePreserved
+12 storage ncmesh store::tests::locked_publication_has_one_winner_without_exclusive_rename
+12 storage ncmesh store::tests::interrupted_writes_are_removed_but_live_and_foreign_files_stay
+12 storage meshgo-tests TestLockedSeedPublicationHasOneWinner
+12 storage meshgo-tests TestInterruptedWritesAreRemoved
 
 13 trunks mesh_relay federation::routing_tests::rejected_trunk_batches_preserve_sequence_and_exact_cost
 13 trunks mesh_relay federation::routing_tests::trunk_envelopes_authenticate_before_reassembly_and_fit_the_mtu

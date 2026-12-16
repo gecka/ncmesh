@@ -9,6 +9,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 #[cfg(windows)]
 mod windows;
 
+use crate::settings::SeedStore;
 use crate::{
     NodeId, PublicKey, RootSeed, SigningSeed, canonicalize_socket_addr, random_bytes, sys,
 };
@@ -119,6 +120,12 @@ impl DurableStore {
             }
         }
 
+        // The store lock excludes every other writer of these directories.
+        // Other stores may still stage a shared seed here, so leave those.
+        for dir in [&root, &peers_dir] {
+            remove_staged_files(dir, |name| is_staged_file(name) && !is_staged_seed(name));
+        }
+
         Ok(Self {
             root,
             canonical_root,
@@ -185,6 +192,7 @@ impl DurableStore {
     pub fn load_or_generate_identity(&self) -> io::Result<(SigningSeed, PublicKey)> {
         let crypto_seed_path = self.seed_path();
         let pub_path = self.public_key_path();
+        remove_stale_seeds(&self.seed_dir);
 
         let seed = if crypto_seed_path.exists() {
             derive_from_root_file(&crypto_seed_path)?
@@ -640,9 +648,104 @@ fn derive_from_root_file(path: &Path) -> io::Result<SigningSeed> {
     Ok(SigningSeed::derive_from_root(&root.0))
 }
 
+/// Matches the names used by `write_staged` and the Go peer.
+fn is_staged_file(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_prefix('.')
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+    stem.strip_prefix("mesh-").is_some_and(hex)
+        || stem
+            .rsplit_once('.')
+            .is_some_and(|(file, suffix)| !file.is_empty() && suffix.len() == 16 && hex(suffix))
+}
+
+fn is_staged_seed(name: &str) -> bool {
+    is_staged_file(name)
+        && name[1..]
+            .strip_prefix(ROOT_CRYPTO_SEED_FILE)
+            .is_some_and(|rest| rest.len() == ".0123456789abcdef.tmp".len())
+}
+
+/// Removes staging files left by a crash. The caller must know that no live
+/// writer owns a matching file. A failure must not stop the store from opening.
+fn remove_staged_files(dir: &Path, stale: impl Fn(&str) -> bool) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            log::warn!("cannot check for interrupted state writes: {err}");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str().is_some_and(&stale)
+            && entry.file_type().is_ok_and(|t| t.is_file())
+            && let Err(err) = fs::remove_file(entry.path())
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            log::warn!("cannot remove an interrupted state write: {err}");
+        }
+    }
+}
+
+/// Creators hold the seed directory lock while a named staging file exists.
+fn remove_stale_seeds(dir: &Path) {
+    #[cfg(unix)]
+    if let Some(_lock) = lock_seed_dir(dir, 1) {
+        remove_staged_files(dir, is_staged_seed);
+    }
+    #[cfg(not(unix))]
+    remove_staged_files(dir, |name| {
+        is_staged_seed(name)
+            && fs::symlink_metadata(dir.join(name))
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > SeedStore::stale_age()))
+    });
+}
+
+/// Locks the directory itself, so a shared one gains no extra file. Returns
+/// `None` if the filesystem has no locks or another process keeps this one.
+#[cfg(unix)]
+fn lock_seed_dir(dir: &Path, attempts: u32) -> Option<File> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(dir)
+        .ok()?;
+    for attempt in 1..=attempts {
+        // SAFETY: the descriptor is open for the duration of the call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Some(file);
+        }
+        let err = io::Error::last_os_error().kind();
+        if !matches!(err, io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) {
+            return None;
+        }
+        if attempt < attempts {
+            std::thread::sleep(SeedStore::lock_retry());
+        }
+    }
+    None
+}
+
+/// Last resort for filesystems without an exclusive rename or hard links. The
+/// caller must hold the seed directory lock, which every mesh creator takes.
+#[cfg(unix)]
+fn publish_locked(tmp: &Path, path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => fs::rename(tmp, path),
+        Err(err) => Err(err),
+    }
+}
+
 /// Prefer an atomic exclusive rename, including on volumes without hard links.
-/// The fallback must also fail if another creator published the seed first.
-fn publish_seed(tmp: &Path, path: &Path) -> io::Result<()> {
+/// Every fallback must also fail if another creator published the seed first.
+fn publish_seed(tmp: &Path, path: &Path, _locked: bool) -> io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};
@@ -678,8 +781,14 @@ fn publish_seed(tmp: &Path, path: &Path) -> io::Result<()> {
     }
     #[cfg(not(windows))]
     {
-        fs::hard_link(tmp, path)?;
-        fs::remove_file(tmp)
+        match fs::hard_link(tmp, path) {
+            Ok(()) => fs::remove_file(tmp),
+            #[cfg(unix)]
+            Err(err) if _locked && err.kind() != io::ErrorKind::AlreadyExists => {
+                publish_locked(tmp, path)
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -723,7 +832,21 @@ fn write_root_seed(path: &Path, bytes: &[u8]) -> io::Result<()> {
             }
         }
     }
-    write_staged(path, bytes, true, |tmp| publish_seed(tmp, path))
+    stage_seed(path, bytes, publish_seed)
+}
+
+fn stage_seed(
+    path: &Path,
+    bytes: &[u8],
+    publish: impl FnOnce(&Path, &Path, bool) -> io::Result<()>,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    let lock = path
+        .parent()
+        .and_then(|dir| lock_seed_dir(dir, SeedStore::lock_attempts()));
+    #[cfg(not(unix))]
+    let lock = None::<File>;
+    write_staged(path, bytes, true, |tmp| publish(tmp, path, lock.is_some()))
 }
 
 fn create_or_load_root_seed(path: &Path) -> io::Result<SigningSeed> {
@@ -942,6 +1065,79 @@ mod tests {
         assert_eq!(fs::metadata(path).unwrap().len(), 0);
     }
 
+    // Exercises the path for filesystems without exclusive rename or links.
+    #[cfg(unix)]
+    #[test]
+    fn locked_publication_has_one_winner_without_exclusive_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(ROOT_CRYPTO_SEED_FILE);
+        let gate = std::sync::Barrier::new(16);
+        let wins = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for i in 0..16u8 {
+                let (path, gate, wins) = (&path, &gate, &wins);
+                scope.spawn(move || {
+                    gate.wait();
+                    let result = stage_seed(path, &[i; 32], |tmp, path, locked| {
+                        assert!(locked);
+                        publish_locked(tmp, path)
+                    });
+                    match result {
+                        Ok(()) => {
+                            wins.fetch_add(1, Ordering::Relaxed);
+                            assert!(fs::read(path).unwrap() == [i; 32]);
+                        }
+                        Err(err) => assert_eq!(err.kind(), io::ErrorKind::AlreadyExists),
+                    }
+                });
+            }
+        });
+        assert_eq!(wins.into_inner(), 1);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_writes_are_removed_but_live_and_foreign_files_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        let state = dir.path().join("state");
+        fs::create_dir_all(state.join("peers")).unwrap();
+        fs::create_dir(&shared).unwrap();
+        let seed_tmp = "..crypto_seed.0123456789abcdef.tmp";
+        let stale = [
+            state.join(".identity.pub.0123456789abcdef.tmp"),
+            state.join(".mesh-12345.tmp"),
+            state.join("peers/.a.contact.0123456789abcdef.tmp"),
+        ];
+        let keep = [
+            // Another store may use this state directory as its seed directory.
+            state.join(seed_tmp),
+            state.join(".mesh-notes.tmp"),
+            shared.join(".identity.pub.0123456789abcdef.tmp"),
+            shared.join(".crypto_seed.0123456789abcdef.tmp"),
+            shared.join("..crypto_seed.backup.tmp"),
+        ];
+        for path in stale.iter().chain(&keep) {
+            fs::write(path, [1; 32]).unwrap();
+        }
+        fs::write(shared.join(seed_tmp), [1; 32]).unwrap();
+        std::os::unix::fs::symlink(&keep[1], shared.join("..crypto_seed.1111111111111111.tmp"))
+            .unwrap();
+
+        let store = DurableStore::open_with_seed_dir(&state, &shared).unwrap();
+        assert!(stale.iter().all(|path| !path.exists()));
+        // A creator is still publishing while it holds the directory lock.
+        let creator = lock_seed_dir(&shared, 1).unwrap();
+        store.load_or_generate_identity().unwrap();
+        assert!(shared.join(seed_tmp).exists());
+        drop(creator);
+        store.load_or_generate_identity().unwrap();
+        assert!(!shared.join(seed_tmp).exists());
+        assert!(keep.iter().all(|path| path.exists()));
+        assert!(fs::read(store.seed_path()).unwrap().len() == 32);
+    }
+
     #[cfg(unix)]
     #[test]
     fn reject_symlinked_private_directory() {
@@ -978,7 +1174,7 @@ mod tests {
         let result = write_staged(&path, &[2; 32], true, |tmp| {
             assert_eq!(fs::metadata(tmp)?.permissions().mode() & 0o777, 0o600);
             write_root_seed(&path, &winner)?;
-            publish_seed(tmp, &path)
+            publish_seed(tmp, &path, false)
         });
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert!(fs::read(&path).unwrap() == winner);

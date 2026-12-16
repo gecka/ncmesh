@@ -12,7 +12,8 @@
 - Keep the 256-entry event channel non-blocking and wipe derived keys via `clear(...)`.
 - Bound TCP reads and writes. Reset registration on reconnect. Keep probes independent
   of discovery queries and test timeouts with `testing/synctest`.
-- Publish only a synced, complete seed without replacement. Reject symlinked seed and
+- Publish only a synced, complete seed without replacement. Follow the seed directory
+  lock, staging names and cleanup rules in [`src/shared/mesh`](../mesh/AGENTS.md). Reject symlinked seed and
   lock files. On Windows protect new state at creation and restore the private
   DACL on the state root and `peers` through validated directory handles.
   Preserve the ACL of any existing external seed directory.
