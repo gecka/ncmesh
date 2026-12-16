@@ -388,7 +388,11 @@ struct ReplayWindow {
 
 impl ReplayWindow {
     fn accept(&mut self, seq: u64) -> bool {
-        if seq == 0 || self.highest.saturating_sub(seq) >= Limits::replay_width() {
+        // mac_packet starts at 1 and must reserve the successor before sending.
+        // Frames can be dropped after numbering, so only bound the trailing gap.
+        if !(1..u64::MAX).contains(&seq)
+            || self.highest.saturating_sub(seq) >= Limits::replay_width()
+        {
             return false;
         }
         let epoch = seq / 64;
@@ -3032,18 +3036,37 @@ mod routing_tests {
     }
 
     #[test]
+    fn exhausted_sequence_leaves_replay_state_intact() {
+        let mut window = ReplayWindow::default();
+        assert!(window.accept(1));
+        assert!(window.accept(2));
+        let words = window.words;
+        assert!(!window.accept(u64::MAX));
+        assert_eq!(window.highest, 2);
+        assert_eq!(window.words, words);
+        assert!(!window.accept(2));
+        assert!(window.accept(3));
+    }
+
+    #[test]
     fn replay_ring_matches_a_sliding_set_across_wraps_and_jumps() {
         let mut w = ReplayWindow::default();
         let mut seen = HashSet::new();
         let mut high = 0u64;
         for seq in (1..=1040u64)
             .flat_map(|i| [i, i.saturating_sub(255), i.saturating_sub(256), i / 2])
-            .chain([5000, 4745, 4744, 5000, u64::MAX, u64::MAX - 255, 0, 5000])
+            .chain([5000, 4745, 4744, 5000, u64::MAX, 5001])
+            .chain([u64::MAX - 1, u64::MAX - 256, u64::MAX - 257, 0, 5000])
         {
-            let expected =
-                seq != 0 && high.saturating_sub(seq) < Limits::replay_width() && seen.insert(seq);
-            assert_eq!(w.accept(seq), expected);
-            high = high.max(seq);
+            let expected = seq != 0
+                && seq.checked_add(1).is_some()
+                && high.saturating_sub(seq) < Limits::replay_width()
+                && seen.insert(seq);
+            assert_eq!(w.accept(seq), expected, "sequence {seq}");
+            if expected {
+                high = high.max(seq);
+            }
+            assert_eq!(w.highest, high);
         }
     }
 
@@ -3214,14 +3237,21 @@ mod routing_tests {
         let ping = a
             .mac_packet(b.local_id, INNER_PING, &pb::Ping { sent_ms: 5 }.encode())
             .unwrap();
+        // Simulate frames dropped after numbering. Even after losing a full
+        // window, the first subsequent split packet must arrive intact.
+        for _ in 0..Limits::replay_width() {
+            a.wrap_trunk(ep, &[1]).unwrap();
+        }
         let pieces = a.wrap_trunk(ep, &[7; UDP_CAP]).unwrap();
         let mut charged = 0;
-        for pkt in &pieces {
+        let mut receive = |pkt: &OutboundTrunkPacket| {
             b.on_packet_with_budget(ep, &pkt.payload, &[], 5, |_| {
                 charged += 1;
                 true
-            });
-        }
+            })
+        };
+        assert_eq!(receive(&pieces[0]), None);
+        assert_eq!(receive(&pieces[1]), Some(vec![7; UDP_CAP]));
         assert_eq!(charged, 2);
         let delayed = a.wrap_trunk(ep, &[8; UDP_CAP]).unwrap();
         b.on_packet(ep, &delayed[0].payload, &[], 6);
@@ -3235,6 +3265,12 @@ mod routing_tests {
         );
         b.on_packet(ep, &ping.payload, &[], 9);
         assert_eq!(b.drain_outbox().len(), 1);
+
+        // The last usable counter must agree on both sides and never wrap.
+        a.neighbors.get_mut(&b.local_id).unwrap().tx_data_seq = u64::MAX - 1;
+        let last = a.wrap_trunk(ep, &[9]).unwrap();
+        assert_eq!(b.on_packet(ep, &last[0].payload, &[], 10), Some(vec![9]));
+        assert!(a.wrap_trunk(ep, &[9]).is_none());
     }
 
     #[test]
