@@ -4978,6 +4978,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn simultaneous_sealed_introductions_keep_the_dial_through_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp = relay.local_addr().unwrap();
+        let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let direct = remote.local_addr().unwrap();
+        let sender = SigningSeed::generate().unwrap().public_key().unwrap();
+        let id = sender.node_id();
+        let contact = InviteSecret::from_contact(Contact::new(sender));
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        cfg.peer_addresses.push(
+            MeshAddress::new(id)
+                .with_name("home")
+                .with_invite(contact.clone())
+                .with_direct_addrs([direct])
+                .with_tcp_relays([tcp]),
+        );
+        let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
+        let connector = svc.tcp_connectors[&tcp].task.id();
+        let path = svc.encode_path(direct, &[]).unwrap();
+        let local = svc.hub.local_node_id();
+        svc.active_invite = Some(ActiveInvite {
+            id: 1,
+            expires_ms: 2 * PROVISIONAL_PEER_TTL_MS,
+            single_use: true,
+        });
+
+        // The other side's sealed introduction finishes before our own cookie arrives.
+        let nonce = [4; sys::MESH_ENROLL_NONCE_SIZE];
+        let mut probe = [0; ENROLL_HELLO_SIZE];
+        let mut cookie = [0; ENROLL_HELLO_SIZE];
+        enroll_probe_encode(&nonce, &id, &local, &mut probe);
+        svc.enroll_cookies
+            .issue_cookie(&probe, &local, &path, 100, &mut cookie)
+            .unwrap();
+        for part in svc
+            .contact_key
+            .introduction(&cookie, &nonce, &sender)
+            .unwrap()
+        {
+            svc.handle_enroll_packet(&part, &path, EnrollDatagramKind::Push, 101)
+                .await;
+        }
+        assert_eq!(svc.peers[svc.peer_by_id[&id]].pending_invite_id, Some(1));
+        let reply = test_cookie(&svc, id, &path);
+        svc.handle_enroll_packet(&reply, &path, EnrollDatagramKind::Cookie, 102)
+            .await;
+        assert_eq!(svc.peers.len(), 1);
+        assert!(svc.outbound_enrolls[&id].sealed.is_some());
+
+        let now = PROVISIONAL_PEER_TTL_MS + 103;
+        svc.reap_expired_provisional_peers(now);
+        assert!(svc.peers.is_empty());
+        assert!(svc.active_invite.is_some());
+        let dial = &svc.outbound_enrolls[&id];
+        assert_eq!(dial.name.as_deref(), Some("home"));
+        assert_eq!(dial.direct_addrs, [direct]);
+        assert_eq!(dial.extra_tcp_relays, [tcp]);
+        assert!(dial.invite.as_ref().unwrap().as_bytes() == contact.as_bytes());
+        assert_eq!(svc.tcp_connectors[&tcp].task.id(), connector);
+
+        let retry = test_cookie(&svc, id, &path);
+        svc.handle_enroll_packet(&retry, &path, EnrollDatagramKind::Cookie, now)
+            .await;
+        assert!(svc.peers[svc.peer_by_id[&id]].peer_pk == sender);
+        assert_eq!(svc.tcp_connectors[&tcp].task.id(), connector);
+    }
+
+    #[tokio::test]
     async fn failed_peer_save_restores_the_dial_and_reuses_its_connector() {
         let dir = tempfile::tempdir().unwrap();
         let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -52,7 +52,7 @@ or skipped test, or a case exceeding 45 seconds. It suppresses raw test logs.
 | --- | --- | --- |
 | `observers` | #7 | Fill the message and observer queues separately. Check command progress, close order and a second peer's data delivery. |
 | `discovery` | #8 | Check retries at capacity, relay additions, DNS changes, repeated challenges and expiry of unanswered registrations. |
-| `enrollment` | #9 | Retry after invalid assembly, full capacity and failed persistence. Verify that retry keeps the original invite, addresses and TCP connector. |
+| `enrollment` | #9 | Exercise simultaneous encrypted introductions, provisional expiry, inconsistent fragments, full capacity and failed persistence. Verify that retry keeps the original invite, addresses and TCP connector. |
 | `shutdown` | #10 | Check EOF, interrupted writes, window recovery and a TCP handover with default and short keepalives. |
 | `flow-control` | #11 | Check retransmission and SACK accounting, control bursts, FIN and window ordering across sessions. |
 | `storage` | #12 | Check concurrent publication, Unix directory and file handling, shared directory permissions, FFI layouts, hub growth and encoding limits. |
