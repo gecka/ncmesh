@@ -1125,7 +1125,11 @@ pub struct TrunkBudget {
 
 impl RelayState {
     pub fn trunk_budget(&self, now: u64) -> TrunkBudget {
-        let init = |cap, rate| unsafe {
+        // Trunks multiplex circuits. Limit a single neighbor to eight
+        // circuit allowances, still subject to the relay-wide ceiling.
+        let init = |cap: u32, rate: u32| unsafe {
+            let cap = cap.saturating_mul(8);
+            let rate = rate.saturating_mul(8);
             let mut bucket = std::mem::MaybeUninit::uninit();
             sys::mesh_rate_bucket_init(bucket.as_mut_ptr(), cap, rate, now);
             bucket.assume_init()
@@ -1136,16 +1140,69 @@ impl RelayState {
         }
     }
 
-    /// Apply the per-circuit allowance to the whole neighbor first, then
-    /// charge the same global counters as locally originated forwards.
+    /// Charge one authenticated frame, including incomplete split packets.
     pub fn charge_trunk(&mut self, neighbor: &mut TrunkBudget, bytes: u32, now: u64) -> bool {
-        let take = |bucket: &mut sys::mesh_rate_bucket, cost| unsafe {
-            sys::mesh_rate_bucket_take(bucket, cost, now) == sys::MESH_OK
+        Self::charge_frames(
+            &mut self.relay,
+            &mut neighbor.packets,
+            &mut neighbor.bytes,
+            1,
+            bytes,
+            now,
+        )
+    }
+
+    /// Charge a previously resolved source circuit for the complete wire batch.
+    pub fn charge_trunk_source(
+        &mut self,
+        source: &RelaySlotSnapshot,
+        frames: u32,
+        bytes: u32,
+        now: u64,
+    ) -> bool {
+        let Some(slot) = self.slots.get_mut(usize::from(source.slot_idx)) else {
+            return false;
         };
-        take(&mut neighbor.packets, sys::MESH_RELAY_PKT_COST)
-            && take(&mut neighbor.bytes, bytes)
-            && take(&mut self.relay.total_pkts, sys::MESH_RELAY_PKT_COST)
-            && take(&mut self.relay.total_bytes, bytes)
+        if !(1..=2).contains(&frames)
+            || slot.active == 0
+            || slot.expires <= now
+            || slot.circuit_id != source.circuit_id.0
+        {
+            return false;
+        }
+        Self::charge_frames(
+            &mut self.relay,
+            &mut slot.fwd_pkts,
+            &mut slot.fwd_bytes,
+            frames,
+            bytes,
+            now,
+        )
+    }
+
+    fn charge_frames(
+        relay: &mut sys::mesh_relay,
+        packets: &mut sys::mesh_rate_bucket,
+        bytes: &mut sys::mesh_rate_bucket,
+        count: u32,
+        size: u32,
+        now: u64,
+    ) -> bool {
+        // Stage all four C bucket operations before committing any of them.
+        let mut next = [*packets, *bytes, relay.total_pkts, relay.total_bytes];
+        let costs = [
+            count * sys::MESH_RELAY_PKT_COST,
+            size,
+            count * sys::MESH_RELAY_PKT_COST,
+            size,
+        ];
+        for (bucket, cost) in next.iter_mut().zip(costs) {
+            if unsafe { sys::mesh_rate_bucket_take(bucket, cost, now) } != sys::MESH_OK {
+                return false;
+            }
+        }
+        [*packets, *bytes, relay.total_pkts, relay.total_bytes] = next;
+        true
     }
 
     pub fn new(
@@ -2445,23 +2502,69 @@ impl Drop for Hub {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn charging_two_frames_is_atomic_at_each_limit() {
+        let mut state = RelayState::new(1, 1, 1, 1, 0).unwrap();
+        let bucket = |tokens| sys::mesh_rate_bucket {
+            capacity: tokens,
+            tokens,
+            refill_per_ms: 1,
+            last: 0,
+        };
+        let cost = sys::MESH_RELAY_PKT_COST;
+        for i in 0..4 {
+            let mut limits = [2 * cost, 1300, 2 * cost, 1300];
+            limits[i] -= 1;
+            let [mut packets, mut bytes, total_packets, total_bytes] = limits.map(bucket);
+            state.relay.total_pkts = total_packets;
+            state.relay.total_bytes = total_bytes;
+            assert!(!RelayState::charge_frames(
+                &mut state.relay,
+                &mut packets,
+                &mut bytes,
+                2,
+                1300,
+                0
+            ));
+            assert_eq!(
+                [
+                    packets.tokens,
+                    bytes.tokens,
+                    state.relay.total_pkts.tokens,
+                    state.relay.total_bytes.tokens
+                ],
+                limits
+            );
+            assert!(RelayState::charge_frames(
+                &mut state.relay,
+                &mut packets,
+                &mut bytes,
+                1,
+                1100,
+                0
+            ));
+        }
+    }
+
+    #[test]
     fn trunk_budgets_limit_each_neighbor_and_share_global_counters() {
         let mut relay = RelayState::new(4, 4, 64, 1, 0).unwrap();
         relay
-            .set_limits(RelayRateLimits::from_mbps_and_pps(0, 10, 0, 100), 0)
+            .set_limits(RelayRateLimits::from_mbps_and_pps(0, 10, 0, 660), 0)
             .unwrap();
         let mut a = relay.trunk_budget(0);
         let mut b = relay.trunk_budget(0);
-        // 8-packet minimum burst per neighbor, 10 packets total.
+        // Eight minimum bursts per neighbor, 66 packets total.
         assert_eq!(
-            (0..30)
+            (0..80)
                 .filter(|_| relay.charge_trunk(&mut a, 100, 0))
                 .count(),
-            8
+            64
         );
         assert!(relay.charge_trunk(&mut b, 100, 0));
         assert!(relay.charge_trunk(&mut b, 100, 0));
+        let before = b.packets.tokens;
         assert!(!relay.charge_trunk(&mut b, 100, 0));
+        assert_eq!(b.packets.tokens, before);
         assert_eq!(relay.relay.total_pkts.tokens, 0);
         assert!(relay.charge_trunk(&mut a, 100, 100));
         relay

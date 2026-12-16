@@ -59,6 +59,9 @@ const PRESENCE_REPUBLISH_MS: u64 = 8_000;
 const PRESENCE_BATCH: usize = 32;
 const QUERY_BATCH: usize = 4;
 const MAX_OUTBOX: usize = 2048;
+const BULK_LIMIT: usize = MAX_OUTBOX - 64;
+const BIND_RESERVE: usize = 4;
+const TARGET_COOLDOWN_MS: u64 = 60_000;
 
 const MAX_PENDING_HANDSHAKES: usize = 24;
 const MAX_AUTO_GOSSIP_PEERS: usize = 20;
@@ -197,6 +200,34 @@ impl WorkWindow {
     }
 }
 
+// Retain only admitted sources so rotating addresses cannot grow the table.
+#[derive(Default)]
+struct SourceWork(VecDeque<(u64, SubnetBucket)>);
+
+impl SourceWork {
+    fn take(&mut self, now: u64, addr: SocketAddr, per_source: usize, total: usize) -> bool {
+        while self
+            .0
+            .front()
+            .is_some_and(|(t, _)| now.saturating_sub(*t) >= 1_000)
+        {
+            self.0.pop_front();
+        }
+        let source = if addr.ip().is_loopback() {
+            SubnetBucket::LoopbackPort(0)
+        } else {
+            SubnetBucket::from_addr(addr)
+        };
+        if self.0.len() >= total
+            || self.0.iter().filter(|(_, s)| *s == source).count() >= per_source
+        {
+            return false;
+        }
+        self.0.push_back((now, source));
+        true
+    }
+}
+
 struct OutboundHandshake {
     answered_cookie: bool,
     init_nonce: [u8; 16],
@@ -256,7 +287,39 @@ impl TrunkQuality {
     }
 }
 
-struct Secret<const N: usize>([u8; N]);
+// Moving a neighbor or growing its table moves only the allocation handle.
+struct Secret<const N: usize>(Box<[u8; N]>);
+
+impl<const N: usize> Secret<N> {
+    fn zeroed() -> Self {
+        Self(Box::new([0; N]))
+    }
+}
+
+impl Secret<48> {
+    fn hmac(key: &[u8], data: &[u8]) -> Self {
+        let mut out = Self::zeroed();
+        ncmesh::hmac_sha384_into(key, data, &mut out.0);
+        out
+    }
+}
+
+impl Secret<32> {
+    fn expand(key: &[u8], label: &[u8]) -> Self {
+        let full = Secret::hmac(key, label);
+        let mut key = Self::zeroed();
+        key.0.copy_from_slice(&full.0[..32]);
+        key
+    }
+
+    fn data_key(&self) -> Self {
+        Self::expand(self.0.as_ref(), b"mesh/auth/trunk-data")
+    }
+}
+
+fn is_data(kind: u8) -> bool {
+    matches!(kind, INNER_TRUNK | INNER_HEAD | INNER_TAIL)
+}
 
 impl<const N: usize> Drop for Secret<N> {
     fn drop(&mut self) {
@@ -272,18 +335,24 @@ struct AuthenticatedNeighbor {
     adv_udp: Option<SocketAddr>,
     adv_tcp: Option<SocketAddr>,
     tx_key: Secret<32>,
+    tx_data_key: Secret<32>,
+    tx_data_seq: u64,
     rx: ReceiveKey,
     previous: Option<(ReceiveKey, u64)>,
     tx_seq: u64,
     quality: TrunkQuality,
     last_rx_ms: u64,
     last_ping_ms: u64,
+    pongs: WorkWindow,
+    queries: WorkWindow,
+    replies_left: usize,
 }
 
 struct ReceiveKey {
     key: Secret<32>,
-    highest_rx_seq: u64,
-    rx_window_mask: u64,
+    data_key: Secret<32>,
+    control: ReplayWindow,
+    data: ReplayWindow,
     // At most one replay window of unmatched authenticated pieces per key.
     partial: HashMap<u64, Vec<u8>>,
 }
@@ -297,9 +366,9 @@ impl ReceiveKey {
             _ => return None,
         };
         // A second head or second tail has the same sequence and was
-        // rejected by accept_seq. Pieces cannot cross receive generations.
+        // rejected by the replay window. Pieces cannot cross receive generations.
         self.partial
-            .retain(|first, _| self.highest_rx_seq.saturating_sub(*first) <= 64);
+            .retain(|first, _| self.data.highest.saturating_sub(*first) <= REPLAY_WIDTH);
         if let Some(mut other) = self.partial.remove(&start) {
             if kind == INNER_HEAD {
                 return Some([body, &other].concat());
@@ -312,35 +381,39 @@ impl ReceiveKey {
         }
     }
 
-    fn authenticates(&self, message: &[u8], tag: &[u8]) -> bool {
-        constant_time_eq(&hmac_sha384(&self.key.0, message)[..32], tag)
+    fn authenticates(&self, data: bool, message: &[u8], tag: &[u8]) -> bool {
+        let key = if data { &self.data_key } else { &self.key };
+        constant_time_eq(&hmac_sha384(key.0.as_ref(), message)[..32], tag)
     }
+}
 
-    fn accept_seq(&mut self, seq: u64) -> bool {
-        if seq == 0 {
+// One epoch per 64-bit word. A jump, including over a full window,
+// requires no shifts and cannot resurrect stale bits on ring wrap.
+const REPLAY_WIDTH: u64 = 256;
+#[derive(Default)]
+struct ReplayWindow {
+    highest: u64,
+    words: [(u64, u64); (REPLAY_WIDTH as usize / 64) + 1],
+}
+
+impl ReplayWindow {
+    fn accept(&mut self, seq: u64) -> bool {
+        if seq == 0 || self.highest.saturating_sub(seq) >= REPLAY_WIDTH {
             return false;
         }
-        if seq > self.highest_rx_seq {
-            let shift = seq - self.highest_rx_seq;
-            if shift >= 64 {
-                self.rx_window_mask = 1;
-            } else {
-                self.rx_window_mask = (self.rx_window_mask << shift) | 1;
-            }
-            self.highest_rx_seq = seq;
-            true
-        } else {
-            let diff = self.highest_rx_seq - seq;
-            if diff >= 64 {
-                return false;
-            }
-            let bit = 1u64 << diff;
-            if (self.rx_window_mask & bit) != 0 {
-                return false;
-            }
-            self.rx_window_mask |= bit;
-            true
+        let epoch = seq / 64;
+        let index = (epoch % self.words.len() as u64) as usize;
+        let word = &mut self.words[index];
+        if word.0 != epoch {
+            *word = (epoch, 0);
         }
+        let bit = 1u64 << (seq % 64);
+        if word.1 & bit != 0 {
+            return false;
+        }
+        word.1 |= bit;
+        self.highest = self.highest.max(seq);
+        true
     }
 }
 
@@ -466,6 +539,8 @@ pub struct BridgeEntry {
 #[derive(Default)]
 pub struct BridgeTable {
     by_vcid: HashMap<CircuitId, BridgeEntry>,
+    reverse_owners: HashMap<CircuitId, NodeId>,
+    reverse_counts: HashMap<NodeId, usize>,
     by_target: HashMap<([u8; RELAY_SHORT_ID_SIZE], u16), CircuitId>,
 }
 
@@ -476,8 +551,51 @@ impl BridgeTable {
 
     pub fn prune(&mut self, now_ms: u64) {
         self.by_vcid.retain(|_, e| now_ms < e.expires_ms);
+        self.reverse_counts.clear();
+        self.reverse_owners.retain(|vcid, owner| {
+            if !self.by_vcid.contains_key(vcid) {
+                return false;
+            }
+            *self.reverse_counts.entry(*owner).or_default() += 1;
+            true
+        });
         self.by_target
             .retain(|_, vcid| self.by_vcid.contains_key(vcid));
+    }
+
+    fn remove_owner(&mut self, vcid: &CircuitId) {
+        if let Some(owner) = self.reverse_owners.remove(vcid)
+            && let Some(n) = self.reverse_counts.get_mut(&owner)
+        {
+            *n -= 1;
+            if *n == 0 {
+                self.reverse_counts.remove(&owner);
+            }
+        }
+    }
+
+    pub(super) fn reverse(
+        &mut self,
+        neighbor: NodeId,
+        relay: RelayShortId,
+        slot: u16,
+        now: u64,
+        taken: impl Fn(&CircuitId) -> bool,
+    ) -> Option<BridgeEntry> {
+        let exists = self
+            .by_target
+            .get(&(relay, slot))
+            .and_then(|id| self.by_vcid.get(id))
+            .is_some_and(|entry| entry.expires_ms > now);
+        if !exists && self.reverse_counts.get(&neighbor).copied().unwrap_or(0) >= MAX_BRIDGES / 4 {
+            return None;
+        }
+        let entry = self.get_or_insert(relay, slot, None, now, taken)?;
+        if !exists {
+            self.reverse_owners.insert(entry.vcid, neighbor);
+            *self.reverse_counts.entry(neighbor).or_default() += 1;
+        }
+        Some(entry)
     }
 
     pub fn lookup_vcid(&mut self, vcid: &CircuitId, now_ms: u64) -> Option<BridgeEntry> {
@@ -485,6 +603,7 @@ impl BridgeTable {
         if now_ms >= entry.expires_ms {
             let target = (entry.remote_relay, entry.remote_slot);
             self.by_vcid.remove(vcid);
+            self.remove_owner(vcid);
             self.by_target.remove(&target);
             return None;
         }
@@ -529,6 +648,7 @@ impl BridgeTable {
                 return Some(*entry);
             }
             self.by_vcid.remove(&existing_vcid);
+            self.remove_owner(&existing_vcid);
             self.by_target.remove(&key);
         }
 
@@ -596,14 +716,15 @@ pub struct FederationEngine {
     targets: HashMap<SocketAddr, DiscoveredRelayTarget>,
     outbound_hs: HashMap<TrunkEndpoint, OutboundHandshake>,
     inbound_hs: Vec<InboundAuthAssembly>,
-    hello_work: WorkWindow,
-    auth_work: WorkWindow,
-    consumed: HashMap<(NodeId, [u8; 16]), u64>,
+    hello_work: SourceWork,
+    auth_work: SourceWork,
+    consumed: HashMap<(Option<TrunkEndpoint>, NodeId, [u8; 16]), u64>,
+    cooldown: HashMap<SubnetBucket, u64>,
     neighbors: HashMap<NodeId, AuthenticatedNeighbor>,
     neighbor_by_ep: HashMap<TrunkEndpoint, NodeId>,
 
     // Matching the self-certifying ID does not prove possession.
-    pending_pks: HashMap<NodeId, (PublicKey, u64)>,
+    pending_pks: HashMap<NodeId, (PublicKey, u64, NodeId)>,
     relay_pks: HashMap<NodeId, PublicKey>,
     short_to_full: HashMap<[u8; RELAY_SHORT_ID_SIZE], NodeId>,
     lsas: HashMap<NodeId, VerifiedLsa>,
@@ -640,8 +761,8 @@ impl FederationEngine {
         let local_pk = local_seed.public_key()?;
         let local_id = local_pk.node_id();
         let local_short = local_id.short_relay_id();
-        let mut cookie_secret = Secret([0u8; 32]);
-        random_bytes(&mut cookie_secret.0)?;
+        let mut cookie_secret = Secret::zeroed();
+        random_bytes(cookie_secret.0.as_mut())?;
 
         let mut relay_pks = HashMap::new();
         relay_pks.insert(local_id, local_pk);
@@ -661,8 +782,9 @@ impl FederationEngine {
             targets: HashMap::new(),
             outbound_hs: HashMap::new(),
             inbound_hs: Vec::new(),
-            hello_work: WorkWindow::default(),
-            auth_work: WorkWindow::default(),
+            hello_work: SourceWork::default(),
+            auth_work: SourceWork::default(),
+            cooldown: HashMap::new(),
             consumed: HashMap::new(),
             neighbors: HashMap::new(),
             neighbor_by_ep: HashMap::new(),
@@ -886,10 +1008,9 @@ impl FederationEngine {
             return true;
         }
         let bucket = SubnetBucket::from_addr(ep.addr);
-        !self
-            .neighbors
-            .values()
-            .any(|n| n.relay_id != relay_id && SubnetBucket::from_addr(n.ep.addr) == bucket)
+        !self.neighbors.values().any(|n| {
+            n.ep != ep && n.relay_id != relay_id && SubnetBucket::from_addr(n.ep.addr) == bucket
+        })
     }
 
     fn cookie_tag(
@@ -906,7 +1027,7 @@ impl FederationEngine {
         msg.extend_from_slice(&encode_endpoint(Some(ep.addr)));
         msg.extend_from_slice(sender_id.as_bytes());
         msg.extend_from_slice(init_nonce);
-        hmac_sha384(&self.cookie_secret.0, &msg)
+        hmac_sha384(self.cookie_secret.0.as_ref(), &msg)
     }
 
     fn verify_cookie(
@@ -979,6 +1100,7 @@ impl FederationEngine {
     ) {
         self.outbound_hs
             .retain(|_, h| now_ms.saturating_sub(h.started_ms) <= HANDSHAKE_TTL_MS);
+        self.cooldown.retain(|_, expiry| now_ms < *expiry);
         self.consumed.retain(|_, expiry| now_ms < *expiry);
         self.inbound_hs
             .retain(|h| now_ms.saturating_sub(h.created_ms) <= HANDSHAKE_TTL_MS);
@@ -990,6 +1112,7 @@ impl FederationEngine {
         self.presence_by_client.retain(|_, l| !l.is_empty());
 
         for neighbor in self.neighbors.values_mut() {
+            neighbor.replies_left = QUERY_BATCH / 2;
             if neighbor
                 .previous
                 .as_ref()
@@ -1009,12 +1132,14 @@ impl FederationEngine {
             .collect();
         for id in dead_ids {
             if let Some(removed) = self.neighbors.remove(&id) {
-                self.neighbor_by_ep.remove(&removed.ep);
+                if self.neighbor_by_ep.get(&removed.ep) == Some(&id) {
+                    self.neighbor_by_ep.remove(&removed.ep);
+                }
                 topology_changed = true;
             }
         }
         self.pending_pks
-            .retain(|_, (_, since)| now_ms.saturating_sub(*since) <= REASSEMBLY_TTL_MS);
+            .retain(|_, (_, since, _)| now_ms.saturating_sub(*since) <= REASSEMBLY_TTL_MS);
         let before_lsas = self.lsas.len();
         self.lsas
             .retain(|_, lsa| now_ms.saturating_sub(lsa.received_ms) <= LSA_TTL_MS);
@@ -1058,6 +1183,12 @@ impl FederationEngine {
                 for (is_tcp, addr) in [(false, udp_opt), (true, tcp_opt)] {
                     if let Some(addr) = addr {
                         self.outbound_hs.remove(&TrunkEndpoint { addr, is_tcp });
+                        if self.cooldown.len() < MAX_AUTO_GOSSIP_PEERS * 16 {
+                            self.cooldown.insert(
+                                SubnetBucket::from_addr(addr),
+                                now_ms.saturating_add(TARGET_COOLDOWN_MS),
+                            );
+                        }
                     }
                 }
                 continue;
@@ -1121,7 +1252,7 @@ impl FederationEngine {
             self.broadcast_gossip(now_ms);
         }
 
-        self.publications_left = PRESENCE_BATCH;
+        self.publications_left = PRESENCE_BATCH + BIND_RESERVE;
         self.query_replies_left = QUERY_BATCH;
         let live: HashSet<_> = live_local_clients
             .iter()
@@ -1134,7 +1265,7 @@ impl FederationEngine {
         // Keep the cursor when topology changes invalidate every timestamp.
         // Repeated churn must not starve the end of the slot list.
         for _ in 0..live_local_clients.len() {
-            if self.publications_left == 0 {
+            if self.publications_left <= BIND_RESERVE {
                 break;
             }
             self.presence_cursor %= live_local_clients.len();
@@ -1175,7 +1306,7 @@ impl FederationEngine {
         }
         let key = (client_id, slot_idx);
         if self.publications_left == 0
-            || self.outbox.len() + HRW_REPLICAS * SIGNED_BLOB_CHUNKS > MAX_OUTBOX
+            || self.outbox.len() + HRW_REPLICAS * SIGNED_BLOB_CHUNKS > BULK_LIMIT
             || self
                 .local_published_at
                 .get(&key)
@@ -1247,6 +1378,17 @@ impl FederationEngine {
         live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
         now_ms: u64,
     ) -> Option<Vec<u8>> {
+        self.on_packet_with_budget(ep, datagram, live_local_clients, now_ms, |_| true)
+    }
+
+    pub(super) fn on_packet_with_budget(
+        &mut self,
+        ep: TrunkEndpoint,
+        datagram: &[u8],
+        live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
+        now_ms: u64,
+        charge: impl FnOnce(NodeId) -> bool,
+    ) -> Option<Vec<u8>> {
         if !is_federation_packet(datagram) {
             return None;
         }
@@ -1264,7 +1406,7 @@ impl FederationEngine {
                 self.on_auth_resp_chunk(ep, datagram, live_local_clients, now_ms)
             }
             pb::PACKET_AUTHENTICATED => {
-                return self.on_mac_frame(ep, datagram, live_local_clients, now_ms);
+                return self.on_mac_frame(ep, datagram, live_local_clients, now_ms, charge);
             }
             _ => {}
         }
@@ -1284,10 +1426,18 @@ impl FederationEngine {
         let Ok(nonce) = <[u8; 16]>::try_from(hello.nonce) else {
             return;
         };
-        if !self.hello_work.take(now_ms, 128) {
+        let bucket = now_ms / COOKIE_BUCKET_MS;
+        let needed = pb::NeighborCookie {
+            node: hello.node,
+            nonce: &nonce,
+            bucket,
+            cookie: &[0; 48],
+        }
+        .encode()
+        .len();
+        if d.len() < needed || !self.hello_work.take(now_ms, ep.addr, 16, 128) {
             return;
         }
-        let bucket = now_ms / COOKIE_BUCKET_MS;
         let tag = self.cookie_tag(bucket, ep, &sender_id, &nonce);
 
         let reply = pb::NeighborCookie {
@@ -1337,7 +1487,9 @@ impl FederationEngine {
         let Some(blob) = signed(&self.local_seed, &transcript, self.local_pk.as_bytes()) else {
             return;
         };
-        if blob.len().div_ceil(AUTH_CHUNK_CAP) != AUTH_CHUNKS {
+        if blob.len().div_ceil(AUTH_CHUNK_CAP) != AUTH_CHUNKS
+            || self.outbox.len() + AUTH_CHUNKS > MAX_OUTBOX
+        {
             return;
         }
         for idx in 0..AUTH_CHUNKS {
@@ -1391,7 +1543,10 @@ impl FederationEngine {
         let Ok(ctag) = <[u8; 48]>::try_from(frame.cookie) else {
             return;
         };
-        if self.consumed.contains_key(&(sender_id, init_nonce))
+        if self
+            .consumed
+            .contains_key(&(Some(ep), sender_id, init_nonce))
+            || self.consumed.contains_key(&(None, sender_id, init_nonce))
             || !self.verify_cookie(bucket, &ctag, ep, &sender_id, &init_nonce, now_ms)
         {
             return;
@@ -1435,14 +1590,17 @@ impl FederationEngine {
             return;
         }
         let completed = self.inbound_hs.swap_remove(slot);
-        if !self.auth_work.take(now_ms, MAX_PENDING_HANDSHAKES) {
+        if !self
+            .auth_work
+            .take(now_ms, ep.addr, 4, MAX_PENDING_HANDSHAKES)
+        {
             return;
         }
         // Consume before expensive verification, even if the signature is
         // invalid. A fresh handshake uses a fresh nonce. The work window
         // bounds consumption to 24 nonces per second for two cookie periods.
         self.consumed.insert(
-            (sender_id, init_nonce),
+            (Some(ep), sender_id, init_nonce),
             now_ms.saturating_add(2 * COOKIE_BUCKET_MS),
         );
         let mut blob = Vec::with_capacity(6500);
@@ -1458,6 +1616,16 @@ impl FederationEngine {
         else {
             return;
         };
+        // An invalid attempt spends only its endpoint's cookie. Once the
+        // signature verifies, suppress duplicates across all endpoints.
+        self.consumed.insert(
+            (None, sender_id, init_nonce),
+            now_ms.saturating_add(2 * COOKIE_BUCKET_MS),
+        );
+        if !self.can_install(sender_id, ep, now_ms) || self.outbox.len() + AUTH_CHUNKS > MAX_OUTBOX
+        {
+            return;
+        }
         let Ok((ct, ss)) = kem_encaps(&ek) else {
             return;
         };
@@ -1608,6 +1776,34 @@ impl FederationEngine {
         );
     }
 
+    fn can_install(&self, id: NodeId, ep: TrunkEndpoint, now: u64) -> bool {
+        if ep.is_tcp
+            && self
+                .neighbors
+                .get(&id)
+                .is_some_and(|old| !old.ep.is_tcp && now.saturating_sub(old.last_rx_ms) < 5_000)
+        {
+            return false;
+        }
+        !self
+            .short_to_full
+            .get(&id.short_relay_id())
+            .is_some_and(|known| *known != id)
+            && (self.relay_pks.contains_key(&id)
+                || self.relay_pks.len() < MAX_GRAPH_RELAYS
+                || self.replaceable_key(ep).is_some())
+    }
+
+    fn replaceable_key(&self, ep: TrunkEndpoint) -> Option<NodeId> {
+        self.neighbor_by_ep.get(&ep).copied().or_else(|| {
+            self.relay_pks
+                .keys()
+                .filter(|id| **id != self.local_id && !self.neighbors.contains_key(id))
+                .min_by_key(|id| self.lsas.get(id).map(|lsa| lsa.received_ms))
+                .copied()
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn install_neighbor(
         &mut self,
@@ -1623,6 +1819,18 @@ impl FederationEngine {
         now_ms: u64,
     ) {
         let short_id = relay_id.short_relay_id();
+        if !self.can_install(relay_id, ep, now_ms) {
+            return;
+        }
+        // An authenticated direct neighbor takes priority over indirect graph state.
+        if !self.relay_pks.contains_key(&relay_id)
+            && self.relay_pks.len() >= MAX_GRAPH_RELAYS
+            && let Some(victim) = self.replaceable_key(ep)
+        {
+            self.relay_pks.remove(&victim);
+            self.short_to_full.remove(&victim.short_relay_id());
+            self.lsas.remove(&victim);
+        }
         if !self.register_relay_pk(relay_id, pk) {
             return;
         }
@@ -1633,19 +1841,19 @@ impl FederationEngine {
         }
 
         let prev_rx = if let Some(old) = self.neighbors.remove(&relay_id) {
-            self.neighbor_by_ep.remove(&old.ep);
-            // Prefer UDP trunk over TCP trunk if an active UDP trunk is already fresh!
-            if !old.ep.is_tcp && ep.is_tcp && now_ms.saturating_sub(old.last_rx_ms) < 5_000 {
-                self.neighbor_by_ep.insert(old.ep, relay_id);
-                self.neighbors.insert(relay_id, old);
-                return;
+            if self.neighbor_by_ep.get(&old.ep) == Some(&relay_id) {
+                self.neighbor_by_ep.remove(&old.ep);
             }
             Some((old.rx, now_ms.saturating_add(10_000)))
         } else {
             None
         };
 
-        self.neighbor_by_ep.insert(ep, relay_id);
+        if let Some(displaced) = self.neighbor_by_ep.insert(ep, relay_id)
+            && displaced != relay_id
+        {
+            self.neighbors.remove(&displaced);
+        }
         self.neighbors.insert(
             relay_id,
             AuthenticatedNeighbor {
@@ -1654,11 +1862,14 @@ impl FederationEngine {
                 ep,
                 adv_udp,
                 adv_tcp,
+                tx_data_key: tx_key.data_key(),
+                tx_data_seq: 1,
                 tx_key,
                 rx: ReceiveKey {
+                    data_key: rx_key.data_key(),
                     key: rx_key,
-                    highest_rx_seq: 0,
-                    rx_window_mask: 0,
+                    control: ReplayWindow::default(),
+                    data: ReplayWindow::default(),
                     partial: HashMap::new(),
                 },
                 previous: prev_rx,
@@ -1666,6 +1877,9 @@ impl FederationEngine {
                 quality: TrunkQuality::new(init_rtt_ms),
                 last_rx_ms: now_ms,
                 last_ping_ms: now_ms,
+                pongs: WorkWindow::default(),
+                queries: WorkWindow::default(),
+                replies_left: QUERY_BATCH / 2,
             },
         );
 
@@ -1741,8 +1955,13 @@ impl FederationEngine {
         body: &[u8],
     ) -> Option<OutboundTrunkPacket> {
         let n = self.neighbors.get_mut(&neighbor_id)?;
-        let seq = n.tx_seq;
-        n.tx_seq = n.tx_seq.checked_add(1)?;
+        let (key, counter) = if is_data(inner_kind) {
+            (&n.tx_data_key, &mut n.tx_data_seq)
+        } else {
+            (&n.tx_key, &mut n.tx_seq)
+        };
+        let seq = *counter;
+        *counter = seq.checked_add(1)?;
 
         let message = pb::Control {
             kind: inner_kind.into(),
@@ -1751,7 +1970,7 @@ impl FederationEngine {
             body,
         }
         .encode();
-        let mac = hmac_sha384(&n.tx_key.0, &message);
+        let mac = hmac_sha384(key.0.as_ref(), &message);
         let frame = pb::Authenticated {
             message: &message,
             mac: &mac[..32],
@@ -1769,6 +1988,7 @@ impl FederationEngine {
         d: &[u8],
         live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
         now_ms: u64,
+        charge: impl FnOnce(NodeId) -> bool,
     ) -> Option<Vec<u8>> {
         let frame = pb::Authenticated::read(d)?;
         if frame.mac.len() != 32 {
@@ -1790,27 +2010,35 @@ impl FederationEngine {
             }
             // Select the authenticating generation before changing any
             // replay state. A duplicate never falls through to another key.
-            let rx = if n.rx.authenticates(mac_in, wire_tag) {
+            let data = is_data(inner_kind);
+            let rx = if n.rx.authenticates(data, mac_in, wire_tag) {
                 &mut n.rx
             } else if let Some((old, expiry)) = &mut n.previous
                 && now_ms < *expiry
-                && old.authenticates(mac_in, wire_tag)
+                && old.authenticates(data, mac_in, wire_tag)
             {
                 old
             } else {
                 return None;
             };
-            if !rx.accept_seq(seq) {
+            let window = if data { &mut rx.data } else { &mut rx.control };
+            if !window.accept(seq) {
                 return None;
             }
             n.last_rx_ms = now_ms;
-            if matches!(inner_kind, INNER_TRUNK | INNER_HEAD | INNER_TAIL) {
+            if data {
+                if !charge(neighbor_id) {
+                    return None;
+                }
                 return rx.trunk(inner_kind, seq, body);
             }
         }
 
         match inner_kind {
-            INNER_PING if pb::Ping::read(body).is_some() => {
+            INNER_PING
+                if pb::Ping::read(body).is_some()
+                    && self.neighbors.get_mut(&neighbor_id)?.pongs.take(now_ms, 8) =>
+            {
                 self.send_mac_frame_to_neighbor(neighbor_id, INNER_PONG, body);
             }
             INNER_PONG => {
@@ -1835,7 +2063,15 @@ impl FederationEngine {
                 live_local_clients,
                 now_ms,
             ),
-            INNER_ROUTE_QUERY => self.on_route_query(neighbor_id, body, live_local_clients, now_ms),
+            INNER_ROUTE_QUERY
+                if self
+                    .neighbors
+                    .get_mut(&neighbor_id)?
+                    .queries
+                    .take(now_ms, 32) =>
+            {
+                self.on_route_query(neighbor_id, body, live_local_clients, now_ms)
+            }
             _ => {}
         }
         None
@@ -1934,12 +2170,16 @@ impl FederationEngine {
             let Some(primary_key) = u_opt.or(t_opt) else {
                 continue;
             };
-            let bucket = SubnetBucket::from_addr(primary_key);
-            let subnet_taken = self
-                .targets
-                .keys()
-                .any(|&a| SubnetBucket::from_addr(a) == bucket);
-            if subnet_taken {
+            if [u_opt, t_opt].into_iter().flatten().any(|addr| {
+                let bucket = SubnetBucket::from_addr(addr);
+                self.cooldown.contains_key(&bucket)
+                    || self
+                        .targets
+                        .values()
+                        .flat_map(|t| [t.udp_addr, t.tcp_addr])
+                        .flatten()
+                        .any(|a| SubnetBucket::from_addr(a) == bucket)
+            }) {
                 continue;
             }
             self.targets.insert(
@@ -1963,6 +2203,9 @@ impl FederationEngine {
     }
 
     fn send_pk_to_neighbor(&mut self, neighbor_id: NodeId, owner_id: NodeId, pk: &PublicKey) {
+        if self.outbox.len() + PK_CHUNKS > BULK_LIMIT {
+            return;
+        }
         let msg_id = self.alloc_msg_id();
         for idx in 0..PK_CHUNKS {
             let start = idx * PK_CHUNK_SIZE;
@@ -1999,7 +2242,11 @@ impl FederationEngine {
             return;
         }
         let rkey = (from_neighbor.short_relay_id(), INNER_PK_CHUNK, msg_id);
-        if !self.reassemblies.contains_key(&rkey) && self.reassemblies.len() >= MAX_REASSEMBLIES {
+        if !self.reassemblies.contains_key(&rkey)
+            && (self.reassemblies.len() >= MAX_REASSEMBLIES
+                || self.reassemblies.keys().filter(|k| k.0 == rkey.0).count()
+                    >= MAX_REASSEMBLIES / 4)
+        {
             return;
         }
         let entry = self
@@ -2022,16 +2269,19 @@ impl FederationEngine {
             return;
         };
         // A signed LSA promotes this key. Never advertise a candidate.
-        if self.pending_pks.len() >= MAX_GRAPH_RELAYS
-            && let Some(oldest) = self
+        if self.pending_pks.contains_key(&owner_id)
+            || self.pending_pks.len() >= MAX_GRAPH_RELAYS
+            || self
                 .pending_pks
-                .iter()
-                .min_by_key(|(_, (_, t))| *t)
-                .map(|(&id, _)| id)
+                .values()
+                .filter(|(_, _, via)| *via == from_neighbor)
+                .count()
+                >= MAX_GRAPH_RELAYS / 4
         {
-            self.pending_pks.remove(&oldest);
+            return;
         }
-        self.pending_pks.insert(owner_id, (verified_pk, now_ms));
+        self.pending_pks
+            .insert(owner_id, (verified_pk, now_ms, from_neighbor));
     }
 
     fn send_signed_blob_to_neighbor(
@@ -2044,7 +2294,7 @@ impl FederationEngine {
     ) {
         let msg_id = self.alloc_msg_id();
         let total = blob.len().div_ceil(SIGNED_BLOB_CHUNK_CAP);
-        if total == 0 || total > SIGNED_BLOB_CHUNKS {
+        if total == 0 || total > SIGNED_BLOB_CHUNKS || self.outbox.len() + total > BULK_LIMIT {
             return;
         }
         for idx in 0..total {
@@ -2163,7 +2413,11 @@ impl FederationEngine {
         }
 
         let rkey = (from_neighbor.short_relay_id(), inner_kind, msg_id);
-        if !self.reassemblies.contains_key(&rkey) && self.reassemblies.len() >= MAX_REASSEMBLIES {
+        if !self.reassemblies.contains_key(&rkey)
+            && (self.reassemblies.len() >= MAX_REASSEMBLIES
+                || self.reassemblies.keys().filter(|k| k.0 == rkey.0).count()
+                    >= MAX_REASSEMBLIES / 4)
+        {
             return;
         }
         let entry = self
@@ -2234,7 +2488,7 @@ impl FederationEngine {
         let Some(&origin_pk) = self
             .relay_pks
             .get(&origin_id)
-            .or_else(|| self.pending_pks.get(&origin_id).map(|(key, _)| key))
+            .or_else(|| self.pending_pks.get(&origin_id).map(|(key, _, _)| key))
         else {
             return;
         };
@@ -2254,6 +2508,9 @@ impl FederationEngine {
                 return;
             };
             neighbors.push((id, cost.max(1)));
+        }
+        if neighbors.is_empty() && !self.relay_pks.contains_key(&origin_id) {
+            return;
         }
         if !self.register_relay_pk(origin_id, origin_pk) {
             return;
@@ -2357,7 +2614,7 @@ impl FederationEngine {
 
     fn on_route_query(
         &mut self,
-        _from_neighbor: NodeId,
+        from_neighbor: NodeId,
         body: &[u8],
         live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
         now_ms: u64,
@@ -2389,13 +2646,22 @@ impl FederationEngine {
             return;
         }
 
+        let Some(neighbor) = self.neighbors.get(&from_neighbor) else {
+            return;
+        };
+        let mut left = neighbor.replies_left.min(self.query_replies_left);
+        if left == 0 {
+            return;
+        }
         // The server supplies a snapshot sorted by client ID once per tick.
         let first = live_local_clients.partition_point(|(id, _, _)| id.0 < target_client_id.0);
         for &(cid, slot_idx, direct_opt) in &live_local_clients[first..] {
-            if cid != target_client_id || self.query_replies_left == 0 {
+            if cid != target_client_id || left == 0 {
                 break;
             }
+            left -= 1;
             self.query_replies_left -= 1;
+            self.neighbors.get_mut(&from_neighbor).unwrap().replies_left -= 1;
             self.local_presence_seq = self.local_presence_seq.saturating_add(1);
             let seq = self.local_presence_seq;
             if let Some(blob) = self.sign_presence(cid, slot_idx, direct_opt, seq) {
@@ -2414,11 +2680,14 @@ impl FederationEngine {
             .map(|list| {
                 list.iter()
                     .filter(|p| now_ms < p.expires_ms)
+                    .take(left)
                     .map(|p| p.raw_signed_blob.clone())
                     .collect()
             })
             .unwrap_or_default();
         for blob in cached_blobs {
+            self.query_replies_left -= 1;
+            self.neighbors.get_mut(&from_neighbor).unwrap().replies_left -= 1;
             self.send_routed_signed_blob(
                 INNER_PRESENCE_CHUNK,
                 requester_short,
@@ -2559,14 +2828,11 @@ fn derive_trunk_keys(
     ctx.extend_from_slice(resp_id.as_bytes());
     ctx.extend_from_slice(init_nonce);
     ctx.extend_from_slice(resp_nonce);
-    let prk = Secret(hmac_sha384(ss, &ctx));
-    let expand = |label: &[u8]| {
-        let full = Secret(hmac_sha384(&prk.0, label));
-        let mut key = Secret([0; 32]);
-        key.0.copy_from_slice(&full.0[..32]);
-        key
-    };
-    (expand(b"init-to-resp"), expand(b"resp-to-init"))
+    let prk = Secret::hmac(ss, &ctx);
+    (
+        Secret::expand(prk.0.as_ref(), b"init-to-resp"),
+        Secret::expand(prk.0.as_ref(), b"resp-to-init"),
+    )
 }
 
 #[cfg(test)]
@@ -2604,8 +2870,14 @@ mod routing_tests {
             }
             assert!(engine.pending_pks.contains_key(&id));
             assert_eq!(engine.relay_pks.len(), 1);
+            let edge = pb::Edge {
+                relay: &engine.local_short,
+                cost: 1,
+            }
+            .encode();
             let payload = pb::LinkState {
                 domain: LSA,
+                neighbors: vec![&edge],
                 origin: id.as_bytes(),
                 sequence: 1,
                 ..Default::default()
@@ -2645,6 +2917,127 @@ mod routing_tests {
     }
 
     #[test]
+    fn endpoint_replacement_and_fresh_udp_preference_agree_on_both_sides() {
+        let new = || {
+            FederationEngine::new(
+                SigningSeed::generate().unwrap(),
+                None,
+                None,
+                &[],
+                &[],
+                &[],
+                false,
+            )
+            .unwrap()
+        };
+        let mut host = new();
+        let mut old = new();
+        let mut replacement = new();
+        let udp = TrunkEndpoint {
+            addr: "127.0.0.1:42".parse().unwrap(),
+            is_tcp: false,
+        };
+        let tcp = TrunkEndpoint {
+            is_tcp: true,
+            ..udp
+        };
+        let handshake = |client: &mut FederationEngine, server: &mut FederationEngine, ep, now| {
+            client.start_handshake(ep, now);
+            for _ in 0..2 {
+                for pkt in client.drain_outbox() {
+                    server.on_packet(ep, &pkt.payload, &[], now);
+                }
+                let replies = server.drain_outbox();
+                if replies.is_empty() {
+                    return false;
+                }
+                for pkt in replies {
+                    client.on_packet(ep, &pkt.payload, &[], now);
+                }
+            }
+            client.drain_outbox();
+            true
+        };
+        assert!(handshake(&mut old, &mut host, udp, 1));
+        assert_eq!(host.neighbor_id(udp), Some(old.local_id));
+        assert!(!handshake(&mut old, &mut host, tcp, 100));
+        assert_eq!(old.neighbor_id(udp), Some(host.local_id));
+        assert!(handshake(&mut replacement, &mut host, udp, 1_000));
+        assert!(!host.has_neighbor(&old.local_id));
+        host.on_tick(&[], NEIGHBOR_IDLE_TIMEOUT_MS + 2);
+        assert_eq!(host.neighbor_id(udp), Some(replacement.local_id));
+        assert!(handshake(
+            &mut replacement,
+            &mut host,
+            tcp,
+            NEIGHBOR_IDLE_TIMEOUT_MS + 3
+        ));
+        assert_eq!(replacement.neighbor_id(tcp), Some(host.local_id));
+        assert_eq!(host.neighbor_id(tcp), Some(replacement.local_id));
+        assert!(host.neighbor_id(udp).is_none());
+
+        // Reserve the graph for a direct connection even when all other
+        // slots contain indirect keys.
+        while host.relay_pks.len() < MAX_GRAPH_RELAYS {
+            let pk = SigningSeed::generate().unwrap().public_key().unwrap();
+            assert!(host.register_relay_pk(pk.node_id(), pk));
+        }
+        let mut direct = new();
+        host.drain_outbox();
+        let next = TrunkEndpoint {
+            addr: "127.0.0.1:43".parse().unwrap(),
+            is_tcp: false,
+        };
+        assert!(handshake(
+            &mut direct,
+            &mut host,
+            next,
+            NEIGHBOR_IDLE_TIMEOUT_MS + 4
+        ));
+        assert_eq!(host.neighbor_id(next), Some(direct.local_id));
+        assert!(host.has_neighbor(&replacement.local_id));
+        assert_eq!(host.relay_pks.len(), MAX_GRAPH_RELAYS);
+        assert_eq!(host.short_to_full.len(), MAX_GRAPH_RELAYS);
+    }
+
+    #[test]
+    fn replay_ring_matches_a_sliding_set_across_wraps_and_jumps() {
+        let mut w = ReplayWindow::default();
+        let mut seen = HashSet::new();
+        let mut high = 0u64;
+        for seq in (1..=1040u64)
+            .flat_map(|i| [i, i.saturating_sub(255), i.saturating_sub(256), i / 2])
+            .chain([5000, 4745, 4744, 5000, u64::MAX, u64::MAX - 255, 0, 5000])
+        {
+            let expected = seq != 0 && high.saturating_sub(seq) < REPLAY_WIDTH && seen.insert(seq);
+            assert_eq!(w.accept(seq), expected);
+            high = high.max(seq);
+        }
+    }
+
+    #[test]
+    fn reverse_bridge_allowance_recovers_on_expiry() {
+        let mut table = BridgeTable::new();
+        let owner = NodeId([1; 48]);
+        for slot in 0..(MAX_BRIDGES / 4) as u16 {
+            table.reverse(owner, [1; 8], slot, 0, |_| false).unwrap();
+        }
+        assert!(table.reverse(owner, [1; 8], 3000, 0, |_| false).is_none());
+        assert!(
+            table
+                .reverse(NodeId([2; 48]), [2; 8], 3000, 0, |_| false)
+                .is_some()
+        );
+        table.prune(BRIDGE_TTL_MS);
+        assert!(table.reverse_counts.is_empty() && table.reverse_owners.is_empty());
+        assert!(
+            table
+                .reverse(owner, [1; 8], 3000, BRIDGE_TTL_MS, |_| false)
+                .is_some()
+        );
+    }
+
+    #[test]
     fn rekey_preserves_old_duplicates_and_independent_progress() {
         let mut receiver = FederationEngine::new(
             SigningSeed::generate().unwrap(),
@@ -2677,8 +3070,8 @@ mod routing_tests {
                 ep,
                 None,
                 None,
-                Secret([key; 32]),
-                Secret([key; 32]),
+                Secret(Box::new([key; 32])),
+                Secret(Box::new([key; 32])),
                 1,
                 &[],
                 now,
@@ -2696,7 +3089,7 @@ mod routing_tests {
             a.drain_outbox().pop().unwrap().payload
         };
         let receive = |b: &mut FederationEngine, frame: &[u8], now| {
-            b.on_mac_frame(ep, frame, &[], now);
+            b.on_packet(ep, frame, &[], now);
             b.drain_outbox().len()
         };
         install(&mut sender, &receiver, 1, 0);
@@ -2750,8 +3143,8 @@ mod routing_tests {
             ep,
             None,
             None,
-            Secret([1; 32]),
-            Secret([2; 32]),
+            Secret(Box::new([1; 32])),
+            Secret(Box::new([2; 32])),
             1,
             &[],
             0,
@@ -2762,8 +3155,8 @@ mod routing_tests {
             ep,
             None,
             None,
-            Secret([2; 32]),
-            Secret([1; 32]),
+            Secret(Box::new([2; 32])),
+            Secret(Box::new([1; 32])),
             1,
             &[],
             0,
@@ -2785,6 +3178,31 @@ mod routing_tests {
             }
         }
         assert!(a.wrap_trunk(ep, &[0; UDP_CAP + 1]).is_none());
+        b.drain_outbox();
+        let ping = a
+            .mac_packet(b.local_id, INNER_PING, &pb::Ping { sent_ms: 5 }.encode())
+            .unwrap();
+        let pieces = a.wrap_trunk(ep, &[7; UDP_CAP]).unwrap();
+        let mut charged = 0;
+        for pkt in &pieces {
+            b.on_packet_with_budget(ep, &pkt.payload, &[], 5, |_| {
+                charged += 1;
+                true
+            });
+        }
+        assert_eq!(charged, 2);
+        let delayed = a.wrap_trunk(ep, &[8; UDP_CAP]).unwrap();
+        b.on_packet(ep, &delayed[0].payload, &[], 6);
+        for _ in 0..160 {
+            let fresh = a.wrap_trunk(ep, &[1]).unwrap();
+            assert_eq!(b.on_packet(ep, &fresh[0].payload, &[], 7), Some(vec![1]));
+        }
+        assert_eq!(
+            b.on_packet(ep, &delayed[1].payload, &[], 8),
+            Some(vec![8; UDP_CAP])
+        );
+        b.on_packet(ep, &ping.payload, &[], 9);
+        assert_eq!(b.drain_outbox().len(), 1);
     }
 
     #[test]
@@ -2932,10 +3350,24 @@ mod routing_tests {
             padding: &[0; 57],
         }
         .encode();
+        let short = pb::NeighborHello {
+            node: peer.as_bytes(),
+            nonce: &[0; 16],
+            padding: &[],
+        }
+        .encode();
+        engine.on_peer_hello(ep, &short, 0);
+        assert!(engine.hello_work.0.is_empty());
         for _ in 0..150 {
             engine.on_peer_hello(ep, &hello, 1);
         }
-        assert_eq!(engine.drain_outbox().len(), 128);
+        assert_eq!(engine.drain_outbox().len(), 16);
+        let other = TrunkEndpoint {
+            addr: "192.0.2.10:44".parse().unwrap(),
+            ..ep
+        };
+        engine.on_peer_hello(other, &hello, 1);
+        assert_eq!(engine.drain_outbox().len(), 1);
         engine.on_peer_hello(ep, &hello, 1001);
         assert_eq!(engine.drain_outbox().len(), 1);
         let chunk = |engine: &mut FederationEngine, nonce: u8, index: u32| {
@@ -2962,6 +3394,17 @@ mod routing_tests {
         }
         assert_eq!(engine.auth_work.0.len(), 1);
         assert_eq!(engine.inbound_hs.len(), 3);
+        for nonce in 1..=8 {
+            for index in 0..AUTH_CHUNKS {
+                chunk(&mut engine, nonce, index as u32);
+            }
+        }
+        assert_eq!(engine.auth_work.0.len(), 4);
+        assert!(
+            engine
+                .auth_work
+                .take(1002, other.addr, 4, MAX_PENDING_HANDSHAKES)
+        );
         engine.on_tick(&[], 1002 + 2 * COOKIE_BUCKET_MS);
         assert!(engine.consumed.is_empty() && engine.inbound_hs.is_empty());
     }
@@ -3142,6 +3585,12 @@ mod routing_tests {
             "[fd00::1]:80",
             "0.0.0.0:80",
             "224.0.0.1:80",
+            "240.0.0.1:80",
+            "198.19.0.1:80",
+            "[64:ff9b::1]:80",
+            "[64:ff9b:1::1]:80",
+            "[fec0::1]:80",
+            "[2002::1]:80",
         ] {
             gossip(&mut engine, "192.0.2.1:80", dst);
         }
@@ -3150,13 +3599,110 @@ mod routing_tests {
         gossip(&mut engine, "127.0.0.1:8002", "[::ffff:127.0.0.1]:8001");
         let target = "127.0.0.1:8001".parse().unwrap();
         assert_eq!(engine.drain_needed_tcp_connectors(), [target]);
+        // A distinct UDP subnet must not mask a duplicate TCP address.
+        let ad = pb::Advertisement {
+            relay: id.as_bytes(),
+            udp: &encode_endpoint(Some("192.0.2.2:4001".parse().unwrap())),
+            tcp: &encode_endpoint(Some(target)),
+        }
+        .encode();
+        engine.on_gossip_relays(
+            TrunkEndpoint {
+                addr: "127.0.0.1:8002".parse().unwrap(),
+                is_tcp: false,
+            },
+            &pb::Gossip { entries: vec![&ad] }.encode(),
+        );
+        assert_eq!(engine.targets.len(), 1);
         for tick in 1..=9 {
             engine.on_tick(&[], tick * DIAL_RETRY_INTERVAL_MS);
             engine.drain_outbox();
             engine.drain_needed_tcp_connectors();
         }
+        gossip(&mut engine, "127.0.0.1:8002", "127.0.0.1:8001");
         assert!(!engine.wants_tcp(target));
         assert!(engine.targets.is_empty() && engine.outbound_hs.is_empty());
+    }
+
+    #[test]
+    fn cached_and_fresh_presence_replies_share_fair_budgets_and_recover() {
+        let mut engine = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let target = NodeId([5; 48]);
+        let mut relays = Vec::new();
+        for port in [40, 41] {
+            let pk = SigningSeed::generate().unwrap().public_key().unwrap();
+            let id = pk.node_id();
+            let ep = TrunkEndpoint {
+                addr: SocketAddr::from(([127, 0, 0, 1], port)),
+                is_tcp: false,
+            };
+            engine.install_neighbor(
+                id,
+                pk,
+                ep,
+                None,
+                None,
+                Secret::zeroed(),
+                Secret::zeroed(),
+                1,
+                &[],
+                0,
+            );
+            relays.push((id, ep));
+        }
+        let cached = SignedPresence {
+            client_id: target,
+            home_relay_id: relays[0].0,
+            home_short: relays[0].0.short_relay_id(),
+            slot_idx: 2,
+            direct_addr: None,
+            seq: 1,
+            raw_signed_blob: vec![0; 4 * SIGNED_BLOB_CHUNK_CAP],
+            expires_ms: 1000,
+        };
+        engine.presence_by_client.insert(target, vec![cached; 4]);
+        let live = [(target, 1, None)];
+        for now in [100, 200] {
+            engine.on_tick(&live, now);
+            engine.drain_outbox();
+            let before = engine.local_presence_seq;
+            for &(id, ep) in &relays {
+                let requester = id.short_relay_id();
+                engine.directory.insert(
+                    requester,
+                    RouteNextHop {
+                        neighbor_ep: ep,
+                        total_cost_ms: 1,
+                        hops: 1,
+                    },
+                );
+                let q = pb::Query {
+                    destination: &engine.local_short,
+                    requester: &requester,
+                    target: target.as_bytes(),
+                    ttl: 1,
+                    ..Default::default()
+                }
+                .encode();
+                engine.on_route_query(id, &q, &live, now);
+                let out = engine.drain_outbox();
+                assert_eq!(out.len(), 2 * SIGNED_BLOB_CHUNKS);
+                assert!(out.iter().all(|p| p.dst == ep));
+                engine.on_route_query(id, &q, &live, now);
+                assert!(engine.drain_outbox().is_empty());
+            }
+            assert_eq!(engine.query_replies_left, 0);
+            assert_eq!(engine.local_presence_seq, before + 2);
+        }
     }
 
     #[test]
@@ -3193,6 +3739,13 @@ mod routing_tests {
         engine.on_tick(&clients, 200);
         assert_eq!(engine.local_presence_seq, (2 * PRESENCE_BATCH) as u64);
         assert!(engine.local_published_at.contains_key(&(clients[32].0, 33)));
+        assert_eq!(engine.publications_left, BIND_RESERVE);
+        engine.publish_local_client_presence(NodeId([222; 48]), 222, None, 201);
+        assert!(
+            engine
+                .local_published_at
+                .contains_key(&(NodeId([222; 48]), 222))
+        );
         for _ in 0..MAX_OUTBOX + 1 {
             engine.enqueue(OutboundTrunkPacket {
                 dst: ep,

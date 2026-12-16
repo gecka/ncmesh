@@ -149,13 +149,16 @@ and shutdown can still run.
 On a Rust `MeshStream`, `flush()` waits for the peer to acknowledge the
 bytes written so far. `shutdown()` also waits for acknowledgement of the
 write half's FIN. The peer application may still have unread bytes.
-Keep the mux running until shutdown completes.
+Keep the mux running until shutdown completes. If a peer keeps advertising
+a zero receive window without accepting queued bytes, the stream times
+out after about 30 seconds. Probe replies alone do not extend the wait.
 
 Hosts that log connections can call `MeshService::start_observed`. It
 returns the handle, ordinary events, peer events and worker. Give the
 ordinary events to the stream mux. Drain peer events independently, even
-while waiting on handle commands. The service waits when the bounded peer
-queue fills. Drop the receiver to stop observing.
+while waiting on handle commands. A full peer queue pauses packet intake
+and path probes. Handle commands and shutdown remain available.
+Drop the receiver to stop observing.
 
 `PeerEvent::Active` captures the selected path at connection, migration
 and any change to the reported hops. A received close preserves the
@@ -359,7 +362,9 @@ forward secrecy across compromised multi-hop relays.
 `proofs/trunk.spthy` models a receive slot in two key generations. It
 checks hop authentication under an explicit key reveal rule, acceptance
 at most once per slot, and a trace that uses the same sequence number
-under each key. The model abstracts the bitmap, expiry and reassembly.
+under each key. It also checks that a data frame and a control message
+can use the same sequence under separate keys. The model abstracts the
+bitmap, expiry and reassembly.
 
 `proofs/observations.spthy` starts with established, independent inbound
 session keys. An attacker can read the connection diagnostics and compromise
