@@ -17,8 +17,11 @@
   shutdown join, and couple split reader/writer halves to cancel siblings and free permits.
 - Keep control and data keys and replay windows separate. Reserve both frames and
   charge both envelopes for a split packet. Reserve outbox capacity for control work.
-- Bound work per source and globally. Keep direct neighbors ahead of indirect graph
-  keys. Remove stale endpoint mappings and retire silent TCP sockets before redial.
+- Never limit hellos by their unproven source. Keep the reply stateless and no larger
+  than the request. After the cookie, bound work per source and globally, with separate
+  capacity for seeds and current neighbors.
+- Keep direct neighbors ahead of indirect graph keys. When the table is full, evict from
+  the neighbor with the largest share. Remove stale endpoint mappings and retire silent TCP sockets before redial.
 - Refresh table counts on the maintenance tick even with statistics logging disabled.
   Back off transient socket errors and propagate fatal listener errors.
 

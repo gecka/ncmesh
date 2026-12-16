@@ -249,6 +249,8 @@ struct InboundAuthAssembly {
     sender_id: NodeId,
     init_nonce: [u8; 16],
     created_ms: u64,
+    /// Uses the capacity reserved for known relay addresses.
+    known: bool,
     parts: [Option<Vec<u8>>; AUTH_CHUNKS],
 }
 
@@ -517,6 +519,8 @@ struct VerifiedLsa {
     neighbors: Vec<([u8; RELAY_SHORT_ID_SIZE], u16)>,
     raw_signed_blob: Vec<u8>,
     received_ms: u64,
+    /// The neighbor whose share of the relay table this entry uses.
+    via: NodeId,
 }
 
 #[derive(Clone, Debug)]
@@ -809,8 +813,8 @@ pub struct FederationEngine {
     targets: HashMap<SocketAddr, DiscoveredRelayTarget>,
     outbound_hs: HashMap<TrunkEndpoint, OutboundHandshake>,
     inbound_hs: Vec<InboundAuthAssembly>,
-    hello_work: SourceWork,
     auth_work: SourceWork,
+    known_auth_work: SourceWork,
     consumed: HashMap<(Option<TrunkEndpoint>, NodeId, [u8; 16]), u64>,
     cooldown: HashMap<SubnetBucket, u64>,
     neighbors: HashMap<NodeId, AuthenticatedNeighbor>,
@@ -876,8 +880,8 @@ impl FederationEngine {
             targets: HashMap::new(),
             outbound_hs: HashMap::new(),
             inbound_hs: Vec::new(),
-            hello_work: SourceWork::default(),
             auth_work: SourceWork::default(),
+            known_auth_work: SourceWork::default(),
             cooldown: HashMap::new(),
             consumed: HashMap::new(),
             neighbors: HashMap::new(),
@@ -1109,6 +1113,20 @@ impl FederationEngine {
         !self.neighbors.values().any(|n| {
             n.ep != ep && n.relay_id != relay_id && SubnetBucket::from_addr(n.ep.addr) == bucket
         })
+    }
+
+    /// Configured seeds and current neighbors. The cookie proves the address
+    /// first, so strangers cannot spend the capacity reserved for these.
+    /// Gossip targets do not count because any neighbor can advertise one.
+    fn is_known_address(&self, ip: IpAddr) -> bool {
+        self.neighbors.values().any(|n| n.ep.addr.ip() == ip)
+            || self
+                .targets
+                .values()
+                .filter(|t| t.is_static)
+                .flat_map(|t| [t.udp_addr, t.tcp_addr])
+                .flatten()
+                .any(|addr| canonicalize_socket_addr(addr).ip() == ip)
     }
 
     fn cookie_tag(
@@ -1543,14 +1561,10 @@ impl FederationEngine {
         }
         .encode()
         .len();
-        if d.len() < needed
-            || !self.hello_work.take(
-                now_ms,
-                ep.addr,
-                Limits::hellos_per_source(),
-                Limits::hello_budget(),
-            )
-        {
+        // Source addresses are still unproven here, so any shared or per-source
+        // limit would let spoofed hellos block a real relay. The reply keeps no
+        // state, costs one MAC and is never larger than the request.
+        if d.len() < needed {
             return;
         }
         let tag = self.cookie_tag(bucket, ep, &sender_id, &nonce);
@@ -1677,11 +1691,16 @@ impl FederationEngine {
                 // Claimed IDs are unverified. Bound pending work by source
                 // even on allowlisted meshes, without evicting other peers.
                 let source = SubnetBucket::handshake_source(ep.addr.ip());
-                if self.inbound_hs.len() >= MAX_PENDING_HANDSHAKES
+                let known = self.is_known_address(ep.addr.ip());
+                if self.inbound_hs.iter().filter(|a| a.known == known).count()
+                    >= MAX_PENDING_HANDSHAKES
                     || self
                         .inbound_hs
                         .iter()
-                        .filter(|a| SubnetBucket::handshake_source(a.ep.addr.ip()) == source)
+                        .filter(|a| {
+                            a.known == known
+                                && SubnetBucket::handshake_source(a.ep.addr.ip()) == source
+                        })
                         .count()
                         >= Limits::pending_per_source()
                 {
@@ -1692,6 +1711,7 @@ impl FederationEngine {
                     sender_id,
                     init_nonce,
                     created_ms: now_ms,
+                    known,
                     parts: Default::default(),
                 });
                 self.inbound_hs.len() - 1
@@ -1702,7 +1722,12 @@ impl FederationEngine {
             return;
         }
         let completed = self.inbound_hs.swap_remove(slot);
-        if !self.auth_work.take(
+        let work = if completed.known {
+            &mut self.known_auth_work
+        } else {
+            &mut self.auth_work
+        };
+        if !work.take(
             now_ms,
             ep.addr,
             Limits::auth_per_source(),
@@ -1712,7 +1737,8 @@ impl FederationEngine {
         }
         // Consume before expensive verification, even if the signature is
         // invalid. A fresh handshake uses a fresh nonce. The work window
-        // bounds consumption to 24 nonces per second for two cookie periods.
+        // bounds consumption to 24 nonces per second, and as many again for
+        // known addresses, for two cookie periods.
         self.consumed.insert(
             (Some(ep), sender_id, init_nonce),
             now_ms.saturating_add(2 * COOKIE_BUCKET_MS),
@@ -1969,13 +1995,48 @@ impl FederationEngine {
     }
 
     fn replaceable_key(&self, ep: TrunkEndpoint) -> Option<NodeId> {
-        self.neighbor_by_ep.get(&ep).copied().or_else(|| {
+        self.neighbor_by_ep
+            .get(&ep)
+            .copied()
+            .or_else(|| self.replaceable_indirect(None))
+    }
+
+    /// Picks the oldest relay learned through the neighbor that fills most of
+    /// the table. Entries left by a departed neighbor go first. A relay learned
+    /// `via` another neighbor may take a place only while that neighbor would
+    /// still hold no more than the largest share, so neither can evict forever.
+    fn replaceable_indirect(&self, via: Option<NodeId>) -> Option<NodeId> {
+        let indirect = || {
             self.relay_pks
                 .keys()
                 .filter(|id| **id != self.local_id && !self.neighbors.contains_key(id))
-                .min_by_key(|id| self.lsas.get(id).map(|lsa| lsa.received_ms))
-                .copied()
-        })
+                .map(|id| (*id, self.lsas.get(id)))
+        };
+        let mut shares: HashMap<NodeId, usize> = HashMap::new();
+        for (_, lsa) in indirect() {
+            if let Some(lsa) = lsa
+                && self.neighbors.contains_key(&lsa.via)
+            {
+                *shares.entry(lsa.via).or_default() += 1;
+            }
+        }
+        let own = via.and_then(|v| shares.get(&v).copied()).unwrap_or(0);
+        indirect()
+            .map(|(id, lsa)| {
+                let share = lsa
+                    .and_then(|l| shares.get(&l.via).copied())
+                    .unwrap_or(usize::MAX);
+                (share, Reverse(lsa.map(|l| l.received_ms)), id)
+            })
+            .max_by_key(|&(share, age, id)| (share, age, id.0))
+            .filter(|(share, ..)| via.is_none() || *share > own + 1)
+            .map(|(_, _, id)| id)
+    }
+
+    fn remove_relay(&mut self, id: NodeId) {
+        self.relay_pks.remove(&id);
+        self.short_to_full.remove(&id.short_relay_id());
+        self.lsas.remove(&id);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2001,9 +2062,7 @@ impl FederationEngine {
             && self.relay_pks.len() >= MAX_GRAPH_RELAYS
             && let Some(victim) = self.replaceable_key(ep)
         {
-            self.relay_pks.remove(&victim);
-            self.short_to_full.remove(&victim.short_relay_id());
-            self.lsas.remove(&victim);
+            self.remove_relay(victim);
         }
         if !self.register_relay_pk(relay_id, pk) {
             return;
@@ -2724,9 +2783,23 @@ impl FederationEngine {
         if neighbors.is_empty() && !self.relay_pks.contains_key(&origin_id) {
             return;
         }
+        // One neighbor may fill a spare table, but must give way to others.
+        if !self.relay_pks.contains_key(&origin_id)
+            && self.relay_pks.len() >= MAX_GRAPH_RELAYS
+            && !self.short_to_full.contains_key(&origin_id.short_relay_id())
+            && let Some(victim) = self.replaceable_indirect(Some(from_neighbor))
+        {
+            self.remove_relay(victim);
+        }
         if !self.register_relay_pk(origin_id, origin_pk) {
             return;
         }
+        let via = self
+            .lsas
+            .get(&origin_id)
+            .map(|old| old.via)
+            .filter(|via| self.neighbors.contains_key(via))
+            .unwrap_or(from_neighbor);
         let was_new_relay = !self.lsas.contains_key(&origin_id);
         self.lsas.insert(
             origin_id,
@@ -2739,6 +2812,7 @@ impl FederationEngine {
                 neighbors,
                 raw_signed_blob: blob.clone(),
                 received_ms: now_ms,
+                via,
             },
         );
 
@@ -4016,24 +4090,158 @@ mod routing_tests {
             SubnetBucket::from_addr(local),
             SubnetBucket::from_addr(other)
         );
-        for (limit, total) in [
-            (Limits::hellos_per_source(), Limits::hello_budget()),
-            (Limits::auth_per_source(), MAX_PENDING_HANDSHAKES),
-        ] {
-            let mut work = SourceWork::default();
-            for _ in 0..limit {
-                assert!(work.take(0, local, limit, total));
-            }
-            for alias in [
-                other,
-                "[::1]:2000".parse().unwrap(),
-                "[::ffff:127.0.0.1]:2000".parse().unwrap(),
-            ] {
-                assert!(!work.take(999, alias, limit, total), "{alias}");
-            }
-            assert!(work.take(999, "192.0.2.1:2000".parse().unwrap(), limit, total));
-            assert!(work.take(1000, other, limit, total));
+        let (limit, total) = (Limits::auth_per_source(), MAX_PENDING_HANDSHAKES);
+        let mut work = SourceWork::default();
+        for _ in 0..limit {
+            assert!(work.take(0, local, limit, total));
         }
+        for alias in [
+            other,
+            "[::1]:2000".parse().unwrap(),
+            "[::ffff:127.0.0.1]:2000".parse().unwrap(),
+        ] {
+            assert!(!work.take(999, alias, limit, total), "{alias}");
+        }
+        assert!(work.take(999, "192.0.2.1:2000".parse().unwrap(), limit, total));
+        assert!(work.take(1000, other, limit, total));
+    }
+
+    #[test]
+    fn strangers_cannot_spend_handshake_capacity_of_known_relays() {
+        let seed_ep = udp_endpoint("203.0.113.5:42");
+        let mut host = test_relay();
+        let mut seed = test_relay();
+        let mut stranger = test_relay();
+        let mut neighbor = test_relay();
+        host.targets.insert(
+            seed_ep.addr,
+            DiscoveredRelayTarget {
+                udp_addr: Some(seed_ep.addr),
+                tcp_addr: None,
+                is_static: true,
+                udp_failures: 0,
+                last_dial_ms: 0,
+                failed_dials: 0,
+            },
+        );
+        let neighbor_ep = udp_endpoint("203.0.114.5:42");
+        assert!(handshake(&mut neighbor, &mut host, neighbor_ep, 1));
+        let claimed = test_relay().local_id;
+        let fill = |host: &mut FederationEngine, chunks: usize, now: u64, tag: u8| {
+            // The first stranger shares the seed's subnet.
+            for subnet in 113..121 {
+                for n in 0..4 {
+                    let ep = udp_endpoint(&format!("203.0.{subnet}.9:666"));
+                    let nonce = [tag + n; 16];
+                    for index in 0..chunks {
+                        let frame = pb::AuthInit {
+                            node: claimed.as_bytes(),
+                            nonce: &nonce,
+                            bucket: 0,
+                            cookie: &host.cookie_tag(0, ep, &claimed, &nonce),
+                            index: index as u32,
+                            payload: &[0; AUTH_CHUNK_CAP],
+                        }
+                        .encode();
+                        host.on_auth_init_chunk(ep, &frame, now);
+                    }
+                }
+            }
+        };
+        // Spend the verification budget, then hold every assembly slot.
+        fill(&mut host, AUTH_CHUNKS, 2_000, 0);
+        assert_eq!(host.auth_work.0.len(), MAX_PENDING_HANDSHAKES);
+        host.inbound_hs.clear();
+        fill(&mut host, 1, 2_001, 100);
+        assert_eq!(host.inbound_hs.len(), MAX_PENDING_HANDSHAKES);
+
+        let other = udp_endpoint("192.0.2.1:42");
+        assert!(!handshake(&mut stranger, &mut host, other, 2_002));
+        assert!(handshake(&mut seed, &mut host, seed_ep, 2_002));
+        assert!(host.has_neighbor(&seed.local_id));
+        // A current neighbor can still reconnect after a restart.
+        neighbor.neighbors.clear();
+        neighbor.neighbor_by_ep.clear();
+        assert!(handshake(&mut neighbor, &mut host, neighbor_ep, 2_002));
+        assert!(host.is_known_address(neighbor_ep.addr.ip()));
+        assert!(!host.is_known_address(other.addr.ip()));
+    }
+
+    #[test]
+    fn one_neighbor_cannot_keep_the_relay_table_from_others() {
+        let mut host = test_relay();
+        let mut greedy = test_relay();
+        let mut fair = test_relay();
+        assert!(handshake(
+            &mut greedy,
+            &mut host,
+            udp_endpoint("192.0.2.1:42"),
+            1
+        ));
+        let advertise = |host: &mut FederationEngine, via: NodeId, now: u64| {
+            let seed = SigningSeed::generate().unwrap();
+            let pk = seed.public_key().unwrap();
+            let id = pk.node_id();
+            let edge = pb::Edge {
+                relay: &via.short_relay_id(),
+                cost: 1,
+            }
+            .encode();
+            let payload = pb::LinkState {
+                domain: LSA,
+                neighbors: vec![&edge],
+                origin: id.as_bytes(),
+                sequence: 1,
+                ..Default::default()
+            }
+            .encode();
+            host.pending_pks.insert(id, (pk, now, via));
+            host.handle_complete_lsa(via, signed(&seed, &payload, &[]).unwrap(), &[], now);
+            host.pending_pks.clear();
+            host.drain_outbox();
+            host.lsas.contains_key(&id)
+        };
+        let share = |host: &FederationEngine, via: NodeId| {
+            host.lsas
+                .iter()
+                .filter(|(id, lsa)| lsa.via == via && !host.neighbors.contains_key(id))
+                .count()
+        };
+        // A relay with one neighbor learns the whole mesh through it.
+        let spare = MAX_GRAPH_RELAYS - 2;
+        for _ in 0..spare {
+            assert!(advertise(&mut host, greedy.local_id, 2));
+        }
+        assert!(!advertise(&mut host, greedy.local_id, 3));
+        assert_eq!(host.relay_pks.len(), MAX_GRAPH_RELAYS);
+
+        // A direct neighbor joins, and its relays can claim an equal share.
+        assert!(handshake(
+            &mut fair,
+            &mut host,
+            udp_endpoint("198.51.100.1:42"),
+            4
+        ));
+        let admitted = (0..spare)
+            .filter(|_| advertise(&mut host, fair.local_id, 5))
+            .count();
+        let (kept, gained) = (share(&host, greedy.local_id), share(&host, fair.local_id));
+        assert_eq!((admitted, kept + gained), (gained, spare - 1));
+        assert!(kept.abs_diff(gained) <= 1, "{kept} {gained}");
+        // Neither side can now push the other out.
+        for via in [greedy.local_id, fair.local_id] {
+            assert!(!advertise(&mut host, via, 6));
+        }
+        assert!(host.has_neighbor(&greedy.local_id) && host.has_neighbor(&fair.local_id));
+        assert_eq!(host.relay_pks.len(), MAX_GRAPH_RELAYS);
+        assert_eq!(host.short_to_full.len(), MAX_GRAPH_RELAYS);
+
+        // Entries of a departed neighbor give way first.
+        let ep = host.neighbors[&greedy.local_id].ep;
+        host.neighbors.remove(&greedy.local_id);
+        host.neighbor_by_ep.remove(&ep);
+        assert!(advertise(&mut host, fair.local_id, 7));
+        assert_eq!(share(&host, fair.local_id), gained + 1);
     }
 
     #[test]
@@ -4070,11 +4278,13 @@ mod routing_tests {
         }
         .encode();
         engine.on_peer_hello(ep, &short, 0);
-        assert!(engine.hello_work.0.is_empty());
+        assert!(engine.drain_outbox().is_empty());
         for _ in 0..150 {
             engine.on_peer_hello(ep, &hello, 1);
         }
-        assert_eq!(engine.drain_outbox().len(), 16);
+        let replies = engine.drain_outbox();
+        assert_eq!(replies.len(), 150);
+        assert!(replies.iter().all(|r| r.payload.len() <= hello.len()));
         let other = TrunkEndpoint {
             addr: "192.0.2.10:44".parse().unwrap(),
             ..ep

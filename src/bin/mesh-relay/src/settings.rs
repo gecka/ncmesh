@@ -42,18 +42,13 @@ impl Federation {
     pub(crate) const fn per_neighbor_share(limit: usize) -> usize {
         limit / 4
     }
-    pub(crate) const fn hellos_per_source() -> usize {
-        16
-    }
-    pub(crate) const fn hello_budget() -> usize {
-        128
-    }
     pub(crate) const fn pending_per_source() -> usize {
         4
     }
-    // At 24 verified handshakes per second, the oldest entry survives over 5 s.
+    // At 24 verified handshakes per second from strangers and 24 from known
+    // addresses, the oldest entry survives over 5 s.
     pub(crate) const fn pending_neighbors() -> usize {
-        128
+        256
     }
     pub(crate) const fn auth_per_source() -> usize {
         4

@@ -15,6 +15,17 @@ reconnect once the old trunk times out, after 18 seconds without traffic
 on UDP or 6 seconds on TCP. If both relays dial at once, they keep the
 session dialed by the lower relay ID.
 
+Cookie requests keep no state and are answered without a rate limit, because
+their source address can be forged. After the cookie proves the address, a
+relay verifies up to 24 handshakes per second from strangers and reserves as
+many again for configured seeds and current neighbors. Strangers with many
+real subnets can still delay another unknown relay. Listing it as a seed
+avoids that.
+
+A relay tracks up to 128 relays. One neighbor may fill the spare places. When
+the table is full, the neighbor using the most gives way until others hold an
+equal share. Direct neighbors always come first.
+
 A relay verifies client return-routability with `HELLO` / `CHALLENGE` cookies,
 maintains 30-second circuit bindings capped per client IP (`--per-ip`), and
 returns peer circuits and observed UDP addresses in `PEERS`. Federated relays
