@@ -94,22 +94,23 @@ func ensureDir(dir string, kind directoryKind) error {
 		return err
 	}
 	repair := err != nil && kind == ownedDir
-	access, share := uint32(windows.FILE_READ_ATTRIBUTES), uint32(windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE)
+	access := uint32(windows.FILE_READ_ATTRIBUTES)
+	share := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE)
 	if repair {
 		// Exclusive access keeps SetSecurityInfo from propagating the change
 		// into existing children, including a nested external seed directory.
-		access |= windows.WRITE_DAC
+		access |= windows.READ_CONTROL | windows.WRITE_DAC
 		share = 0
 	}
 	h, err := windows.CreateFile(p, access, share, nil, windows.OPEN_EXISTING,
 		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
-		return err
+		return os.NewSyscallError("CreateFileW(directory)", err)
 	}
 	defer windows.CloseHandle(h)
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
-		return err
+		return os.NewSyscallError("GetFileInformationByHandle", err)
 	}
 	if info.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != windows.FILE_ATTRIBUTE_DIRECTORY {
 		return os.ErrInvalid
@@ -124,8 +125,9 @@ func ensureDir(dir string, kind directoryKind) error {
 	if acl == nil { // A null DACL would grant everyone full access.
 		return os.ErrInvalid
 	}
-	return windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT,
+	err = windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT,
 		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil)
+	return os.NewSyscallError("SetSecurityInfo", err)
 }
 
 func createPrivateTemp(dir string) (*os.File, error) {

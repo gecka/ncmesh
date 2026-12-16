@@ -22,7 +22,7 @@ use windows_sys::Win32::{
     Storage::FileSystem::{
         CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        MoveFileW, OPEN_ALWAYS, WRITE_DAC,
+        MoveFileW, OPEN_ALWAYS, READ_CONTROL, WRITE_DAC,
     },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
@@ -167,7 +167,7 @@ pub(super) fn ensure_dir(path: &Path, kind: Directory) -> io::Result<()> {
         // Exclusive access keeps SetSecurityInfo from propagating to children,
         // which may include an independently managed seed directory.
         options
-            .access_mode(FILE_READ_ATTRIBUTES | WRITE_DAC)
+            .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)
             .share_mode(0);
     } else {
         options.access_mode(FILE_READ_ATTRIBUTES);
