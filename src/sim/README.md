@@ -50,7 +50,7 @@ or skipped test, or a case exceeding 45 seconds. It suppresses raw test logs.
 
 | `SIM_CASES` group | Issue | Behavior and variation |
 | --- | --- | --- |
-| `observers` | #7 | Fill the message and observer queues separately. Check command progress and close order. A stalled observer permits another peer to progress. A blocked main lifecycle event can still pause intake. |
+| `observers` | #7 | Fill the message and observer queues separately. Check command progress and close order. Other peers connect, close and reconnect while either queue is stalled. |
 | `discovery` | #8 | Check retries at capacity, relay additions, DNS changes, repeated challenges and expiry of unanswered registrations. |
 | `enrollment` | #9 | Exercise simultaneous encrypted introductions, provisional expiry, inconsistent fragments, full capacity and failed persistence. Verify that retry keeps the original invite, addresses and TCP connector. |
 | `shutdown` | #10 | Check EOF, interrupted writes, window recovery and a TCP handover with default and short keepalives. |

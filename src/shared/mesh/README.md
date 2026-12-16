@@ -150,9 +150,11 @@ the 1,200-byte limit unchanged.
 ### Event delivery and stream completion
 
 Drain the ordinary `MeshService` event queue continuously. When it fills,
-the service drops new message events. A connection, migration or close
-event pauses packet intake until the receiver makes room. Handle commands
-and shutdown can still run.
+the service drops new message events but keeps serving every peer. Each
+peer's last close and the connection or migration after it wait until the
+receiver makes room. Earlier changes for that peer are merged into them.
+Messages are dropped until the waiting events are delivered, so none can
+arrive ahead of a session boundary.
 
 On a Rust `MeshStream`, `flush()` waits for the peer to acknowledge the
 bytes written so far. `shutdown()` also waits for acknowledgement of the

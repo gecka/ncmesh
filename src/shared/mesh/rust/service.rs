@@ -123,6 +123,66 @@ pub enum MeshEvent {
     },
 }
 
+/// Lifecycle events that did not fit in the event queue. Each peer keeps its
+/// last close and what followed it, which is enough for a consumer to end the
+/// old session and adopt the current one. Memory is bounded by the peer table.
+#[derive(Default)]
+struct LifecycleBacklog {
+    order: VecDeque<NodeId>,
+    peers: HashMap<NodeId, PendingLifecycle>,
+}
+
+#[derive(Default)]
+struct PendingLifecycle {
+    closed: Option<MeshEvent>,
+    then: Option<MeshEvent>,
+}
+
+impl LifecycleBacklog {
+    fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    fn push(&mut self, event: MeshEvent) {
+        let peer_id = match &event {
+            MeshEvent::MessageReceived { .. } => return,
+            MeshEvent::PeerConnected { peer_id, .. }
+            | MeshEvent::PeerMigrated { peer_id, .. }
+            | MeshEvent::PeerClosed { peer_id, .. } => *peer_id,
+        };
+        let pending = self.peers.entry(peer_id).or_insert_with(|| {
+            self.order.push_back(peer_id);
+            PendingLifecycle::default()
+        });
+        match (&event, &mut pending.then) {
+            (MeshEvent::PeerClosed { .. }, then) => {
+                *then = None;
+                pending.closed = Some(event);
+            }
+            // The consumer has yet to hear of this session. Report its
+            // connection once, on the current route.
+            (
+                MeshEvent::PeerMigrated { transport, .. },
+                Some(MeshEvent::PeerConnected {
+                    transport: current, ..
+                }),
+            ) => *current = transport.clone(),
+            (_, then) => *then = Some(event),
+        }
+    }
+
+    fn pop(&mut self) -> Option<MeshEvent> {
+        let peer_id = *self.order.front()?;
+        let pending = self.peers.get_mut(&peer_id)?;
+        let event = pending.closed.take().or_else(|| pending.then.take());
+        if pending.then.is_none() {
+            self.peers.remove(&peer_id);
+            self.order.pop_front();
+        }
+        event
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PeerConfig {
     pub public_key: PublicKey,
@@ -1325,7 +1385,7 @@ pub struct MeshService {
     next_retry_scan_ms: u64,
     cmd_rx: mpsc::Receiver<Command>,
     event_tx: mpsc::Sender<MeshEvent>,
-    pending_event: Option<MeshEvent>,
+    lifecycle: LifecycleBacklog,
     peer_tx: Option<mpsc::Sender<PeerEvent>>,
     pending_peer: VecDeque<PeerEvent>,
     observer_lagged: bool,
@@ -1638,7 +1698,7 @@ impl MeshService {
             next_retry_scan_ms: 0,
             cmd_rx,
             event_tx,
-            pending_event: None,
+            lifecycle: LifecycleBacklog::default(),
             peer_tx: None,
             pending_peer: VecDeque::new(),
             observer_lagged: false,
@@ -2185,19 +2245,21 @@ impl MeshService {
         self.observe(PeerEvent::Closed { peer_id, peer_code });
     }
 
-    fn intake_paused(&self) -> bool {
-        self.pending_event.is_some()
-    }
-
+    /// Never blocks packet intake. A full queue drops messages. Lifecycle
+    /// events wait, and later messages are dropped until they are delivered, so
+    /// no message can overtake the session boundary before it.
     fn emit_event(&mut self, ev: MeshEvent) {
-        if let Err(mpsc::error::TrySendError::Full(event)) = self.event_tx.try_send(ev)
-            && !matches!(event, MeshEvent::MessageReceived { .. })
-        {
-            // Packet handlers produce at most one lifecycle change. Pause reads
-            // until it is delivered so the mux never misses a session boundary.
-            debug_assert!(self.pending_event.is_none());
-            self.pending_event = Some(event);
-        }
+        let ev = if self.lifecycle.is_empty() {
+            match self.event_tx.try_send(ev) {
+                Err(mpsc::error::TrySendError::Full(ev)) => ev,
+                _ => return,
+            }
+        } else {
+            ev
+        };
+        self.lifecycle.push(ev);
+        // Only a committed peer emits events, and its slot is never removed.
+        debug_assert!(self.lifecycle.order.len() <= self.peers.len().max(1));
     }
 
     fn has_any_relays(&self) -> bool {
@@ -4020,7 +4082,7 @@ impl MeshService {
             }
             Command::ConnectAddress { address, resp } => {
                 let res = self.register_target_address(*address, now);
-                if res.is_ok() && !self.intake_paused() {
+                if res.is_ok() {
                     self.send_relay_hellos(now).await;
                     self.drive_connects_and_upgrades(now).await;
                     self.poll_all_peers(now).await;
@@ -4037,9 +4099,7 @@ impl MeshService {
                     push_unique_sock(&mut self.config.relays, addr);
                     self.ensure_udp_relay(addr);
                 }
-                if !self.intake_paused() {
-                    self.send_relay_hellos(now).await;
-                }
+                self.send_relay_hellos(now).await;
                 let _ = resp.send(());
                 false
             }
@@ -4082,12 +4142,10 @@ impl MeshService {
         let mut rx_buf = [0u8; UDP_CAP + 1];
         let mut ticker = tokio::time::interval(self.config.tick_interval);
 
-        if !self.intake_paused() {
-            let now = self.now_ms();
-            self.maybe_refresh_discovery(now).await;
-            self.drive_connects_and_upgrades(now).await;
-            self.poll_all_peers(now).await;
-        }
+        let now = self.now_ms();
+        self.maybe_refresh_discovery(now).await;
+        self.drive_connects_and_upgrades(now).await;
+        self.poll_all_peers(now).await;
 
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let events = self.event_tx.clone();
@@ -4099,7 +4157,6 @@ impl MeshService {
                 observer = None;
             }
             let sock = Arc::clone(&self.socket);
-            let reading = !self.intake_paused();
             tokio::select! {
                 maybe_cmd = self.cmd_rx.recv() => {
                     match maybe_cmd {
@@ -4114,10 +4171,10 @@ impl MeshService {
                         }
                     }
                 }
-                permit = events.reserve(), if self.pending_event.is_some() => {
-                    let event = self.pending_event.take().unwrap();
-                    if let Ok(permit) = permit {
-                        permit.send(event);
+                permit = events.reserve(), if !self.lifecycle.is_empty() => {
+                    match permit {
+                        Ok(permit) => permit.send(self.lifecycle.pop().unwrap()),
+                        Err(_) => self.lifecycle = LifecycleBacklog::default(),
                     }
                 }
                 permit = async { observer.as_ref().unwrap().reserve().await }, if !self.pending_peer.is_empty() => {
@@ -4129,14 +4186,14 @@ impl MeshService {
                         }
                     }
                 }
-                changed = self.dns.refresh(), if reading => {
+                changed = self.dns.refresh() => {
                     if changed {
                         self.apply_dns();
                         self.send_relay_hellos(self.now_ms()).await;
                     }
                 }
                 _ = async { tokio::time::sleep_until(udp_retry.unwrap()).await }, if udp_retry.is_some() => udp_retry = None,
-                res = sock.recv_from(&mut rx_buf), if reading && udp_retry.is_none() => {
+                res = sock.recv_from(&mut rx_buf), if udp_retry.is_none() => {
                     if let Err(err) = &res {
                         warn!("UDP receive failed: {err}");
                         udp_retry = Some(tokio::time::Instant::now() + settings::udp_retry_delay());
@@ -4159,7 +4216,7 @@ impl MeshService {
                         }
                     }
                 }
-                maybe_tcp = self.tcp_in_rx.recv(), if reading => {
+                maybe_tcp = self.tcp_in_rx.recv() => {
                     if let Some(frame) = maybe_tcp
                         && let Some(connector) = self.tcp_connectors.get_mut(&frame.relay_addr)
                     {
@@ -4179,9 +4236,7 @@ impl MeshService {
                         }
                     }
                 }
-                // Do not probe a path or count unanswered probes while the
-                // application is preventing us from reading the replies.
-                _ = ticker.tick(), if reading => {
+                _ = ticker.tick() => {
                     let t = self.now_ms();
                     self.poll_all_peers(t).await;
                     self.maybe_refresh_discovery(t).await;
@@ -4296,7 +4351,6 @@ mod tests {
             service.observe_close(id, Some(n as u8));
         }
         assert_eq!(service.pending_peer.len(), limit);
-        assert!(!service.intake_paused());
         let task = tokio::spawn(service.run_loop());
         tokio::time::timeout(Duration::from_secs(2), async {
             for n in 0..=limit {
@@ -4349,6 +4403,142 @@ mod tests {
         }
     }
 
+    #[test]
+    fn lifecycle_backlog_keeps_the_last_session_boundary_of_each_peer() {
+        let route = |port| TransportKind::Direct(([127, 0, 0, 1], port).into());
+        let connected = |peer_id, port| MeshEvent::PeerConnected {
+            peer_id,
+            transport: route(port),
+        };
+        let migrated = |peer_id, port| MeshEvent::PeerMigrated {
+            peer_id,
+            transport: route(port),
+        };
+        let closed = |peer_id, reason| MeshEvent::PeerClosed { peer_id, reason };
+        let (a, b, c) = (NodeId([1; 48]), NodeId([2; 48]), NodeId([3; 48]));
+        let mut backlog = LifecycleBacklog::default();
+        for round in 0..1000 {
+            backlog.push(migrated(b, round));
+            backlog.push(closed(a, round as u8));
+            backlog.push(connected(a, round));
+            backlog.push(migrated(a, round + 1));
+            backlog.push(connected(c, round));
+            backlog.push(closed(c, 9));
+            backlog.push(MeshEvent::MessageReceived {
+                peer_id: a,
+                payload: vec![1],
+                record_order: None,
+            });
+        }
+        assert_eq!((backlog.order.len(), backlog.peers.len()), (3, 3));
+        assert_eq!(backlog.pop(), Some(migrated(b, 999)));
+        assert_eq!(backlog.pop(), Some(closed(a, 231)));
+        // Another cycle while the previous one is only half delivered.
+        backlog.push(closed(a, 4));
+        backlog.push(connected(a, 5));
+        for event in [closed(a, 4), connected(a, 5), closed(c, 9)] {
+            assert_eq!(backlog.pop(), Some(event));
+        }
+        assert!(backlog.is_empty() && backlog.peers.is_empty());
+        assert_eq!(backlog.pop(), None);
+    }
+
+    #[tokio::test]
+    async fn stalled_event_queue_does_not_stop_other_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let config =
+            |name| MeshServiceConfig::new(dir.path().join(name), "127.0.0.1:0".parse().unwrap());
+        let (first, mut first_events, first_job) =
+            MeshService::start(config("first")).await.unwrap();
+        let (second, mut second_events, second_job) =
+            MeshService::start(config("second")).await.unwrap();
+        let (hub, mut events, mut service) = MeshService::prepare(config("hub")).await.unwrap();
+        let filler = MeshEvent::MessageReceived {
+            peer_id: hub.local_node_id(),
+            payload: vec![0],
+            record_order: None,
+        };
+        for _ in 0..events.max_capacity() {
+            service.emit_event(filler.clone());
+        }
+        let job = tokio::spawn(service.run_loop());
+        let address = hub
+            .create_invite(Duration::from_secs(60), false, false)
+            .await
+            .unwrap()
+            .with_direct_addrs([hub.local_addr()]);
+        let hub_id = hub.local_node_id();
+        // Either side can finish the handshake first. Commands still work here.
+        let connected = async |peer: &MeshHandle| {
+            while hub
+                .peer_status(peer.local_node_id())
+                .await
+                .is_none_or(|status| !status.connected)
+            {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(8), async {
+            // The hub's queue stays full throughout, so both connections and
+            // the first peer's reconnection depend on continued packet intake.
+            for (peer, source) in [(&first, &mut first_events), (&second, &mut second_events)] {
+                peer.connect_address(address.clone()).await.unwrap();
+                assert!(matches!(
+                    source.recv().await,
+                    Some(MeshEvent::PeerConnected { .. })
+                ));
+                connected(peer).await;
+            }
+            first.close_peer(hub_id, 3).await.unwrap();
+            while !matches!(
+                first_events.recv().await.unwrap(),
+                MeshEvent::PeerConnected { .. }
+            ) {}
+            connected(&first).await;
+            assert_eq!(events.capacity(), 0);
+            for _ in 0..events.max_capacity() {
+                assert_eq!(events.recv().await, Some(filler.clone()));
+            }
+            let (a, b) = (first.local_node_id(), second.local_node_id());
+            let mut seen: HashMap<NodeId, Vec<Option<u8>>> = HashMap::new();
+            while seen.values().map(Vec::len).sum::<usize>() < 3 {
+                match events.recv().await.unwrap() {
+                    MeshEvent::PeerConnected { peer_id, .. } => {
+                        seen.entry(peer_id).or_default().push(None)
+                    }
+                    MeshEvent::PeerClosed { peer_id, reason } => {
+                        seen.entry(peer_id).or_default().push(Some(reason))
+                    }
+                    MeshEvent::PeerMigrated { .. } => {}
+                    event => panic!("unexpected {event:?}"),
+                }
+            }
+            assert_eq!(
+                seen,
+                HashMap::from([(a, vec![Some(3), None]), (b, vec![None])])
+            );
+            first.send_message(hub_id, vec![5]).await.unwrap();
+            loop {
+                match events.recv().await.unwrap() {
+                    MeshEvent::MessageReceived {
+                        peer_id, payload, ..
+                    } => {
+                        assert_eq!((peer_id, payload), (a, vec![5]));
+                        break;
+                    }
+                    MeshEvent::PeerMigrated { .. } => {}
+                    event => panic!("unexpected {event:?}"),
+                }
+            }
+        })
+        .await
+        .expect("peers must connect while the event queue is stalled");
+        for (peer, task) in [(first, first_job), (second, second_job), (hub, job)] {
+            peer.shutdown().await;
+            task.await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn stalled_events_preserve_lifecycle_and_command_progress() {
         let dir = tempfile::tempdir().unwrap();
@@ -4364,13 +4554,21 @@ mod tests {
         for _ in 0..=events.max_capacity() {
             service.emit_event(data.clone());
         }
-        assert!(service.pending_event.is_none());
+        assert!(service.lifecycle.is_empty());
         service.emit_event(close.clone());
+        // A later message cannot take the free place ahead of the close.
+        assert_eq!(events.recv().await, Some(data.clone()));
+        service.emit_event(MeshEvent::MessageReceived {
+            peer_id,
+            payload: vec![2],
+            record_order: None,
+        });
+        assert_eq!(events.capacity(), 1);
         let task = tokio::spawn(service.run_loop());
         tokio::time::timeout(Duration::from_secs(2), async {
             assert!(handle.peer_status(peer_id).await.is_none());
             assert!(handle.send_message(peer_id, vec![1]).await.is_err());
-            for _ in 0..events.max_capacity() {
+            for _ in 1..events.max_capacity() {
                 assert_eq!(events.recv().await, Some(data.clone()));
             }
             assert_eq!(events.recv().await, Some(close));
@@ -4394,7 +4592,7 @@ mod tests {
         for _ in 0..=events.max_capacity() {
             service.emit_event(MeshEvent::PeerClosed { peer_id, reason: 0 });
         }
-        assert!(service.pending_event.is_some());
+        assert!(!service.lifecycle.is_empty());
         tokio::time::timeout(Duration::from_secs(2), async {
             let (_socket, _) = relay.accept().await.unwrap();
             let run = async {

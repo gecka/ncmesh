@@ -16,9 +16,10 @@
 
 ## Rust Runtime (`rust/service.rs`, `rust/stream.rs`, `rust/store.rs`, `rust/dns.rs`)
 
-- `MeshService::run_loop` backpressures lifecycle `MeshEvent`s via `pending_event` +
-  `event_tx` reserve (so `MeshStreamMux` keeps session boundaries); only
-  `MeshEvent::MessageReceived` drops when full. Keep observer events ordered in
+- A full event queue must never pause `MeshService::run_loop` intake, timers or commands.
+  `MeshEvent::MessageReceived` drops. `LifecycleBacklog` keeps each peer's last close and
+  what followed it, bounded by the peer table, and delivers them before any later message
+  (so `MeshStreamMux` keeps session boundaries). Keep observer events ordered in
   `pending_peer`. Bound the observer backlog and terminate a lagged feed after
   its ordered prefix. Keep packet intake and probes independent of the observer.
 - Keep TCP checks per socket. Local writes cannot reset the response deadline.
