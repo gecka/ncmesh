@@ -103,6 +103,7 @@ jobs:
             bash -n "$script"
           done
           python3 -m py_compile src/sim/scripts/*.py
+          python3 -m unittest discover -s src/sim/scripts
           docker compose -f src/sim/compose.yaml config --quiet
 
       - name: Run isolated Docker regressions and TCP handover

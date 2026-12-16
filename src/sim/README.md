@@ -8,10 +8,11 @@ not contact public peers.
 | What to check | Command |
 | --- | --- |
 | Isolated regressions, Rust library suites and TCP handover | `make test-sim` |
-| Isolated behavior regressions without the handover | `make test-regressions` |
-| Only observer and receive window behavior | `SIM_CASES=observers,flow-control make test-regressions` |
-| Only the two-LAN handover | `make test-handover` |
-| Slower mobile uplink with mandatory traffic shaping | `SIM_MOBILE_PROFILE=slow make test-handover` |
+| List the registered tests without starting containers | `./src/sim/run_isolated.sh --list` |
+| Isolated behavior regressions without the handover | `./src/sim/run_isolated.sh --regressions-only` |
+| Only observer and receive window behavior | `SIM_CASES=observers,flow-control ./src/sim/run_isolated.sh --regressions-only` |
+| Only the two-LAN handover | `./src/sim/run_isolated.sh --handover-only` |
+| Slower mobile uplink with mandatory traffic shaping | `SIM_MOBILE_PROFILE=slow ./src/sim/run_isolated.sh --handover-only` |
 | One open stream across a clean disconnect and a silent failure | `cargo test --locked -p mesh-test --test reconnect live_tcp_stream -- --nocapture` |
 | Go path selection under loss | `go test -count=1 ./src/sim/go` |
 | Six phases covering NAT, relay selection and firewall behavior | `./src/sim/run_sim.sh` |
@@ -30,7 +31,7 @@ The handover tests default to Docker. To use Podman, run
 
 ```sh
 CONTAINER_ENGINE=podman make test-sim
-CONTAINER_ENGINE=podman SIM_MOBILE_PROFILE=slow make test-handover
+CONTAINER_ENGINE=podman SIM_MOBILE_PROFILE=slow ./src/sim/run_isolated.sh --handover-only
 ```
 
 Use `./src/sim/run_isolated.sh --help` or `./src/sim/run_sim.sh --help`
@@ -39,7 +40,7 @@ zero. Unknown options exit with status 2.
 
 ## Behavior regressions
 
-`make test-regressions` runs the [same named Rust and Go tests](scripts/behavior_regressions.py)
+`./src/sim/run_isolated.sh --regressions-only` runs the [listed Rust and Go tests](scripts/regressions.txt)
 in a single disposable Linux container with only loopback, all capabilities
 dropped and temporary state in memory. Cases use real sockets where needed
 and controlled clocks or state transitions for ordering and capacity checks.
@@ -60,8 +61,9 @@ or skipped test, or a case exceeding 45 seconds. It suppresses raw test logs.
 | `federation` | #15 | Check handshake quotas, key expiry, address scope, refresh fairness and maintenance with logging off. |
 | `workers` | #16 | Check accept retries, socket cancellation, idle shutdown, CLI exit under traffic and silent TCP recovery. |
 
-`SIM_CASES` accepts a comma-separated selection of names or numbers such as
-`7,11`. The default is `all`. For native debugging, use the test name after
+`SIM_CASES` accepts a comma-separated selection of group names or issue numbers
+with `--list` and `--regressions-only`. The default is `all`. Each group runs
+once, even if selected by both name and number. For native debugging, use the test name after
 the binary name in the output, for example
 
 ```sh
@@ -74,6 +76,25 @@ These are bounded behavior checks. Native Windows tests verify directory ACLs.
 The [workspace checks and proofs](../../CONTRIBUTING.md) cover other platforms,
 bindings, sanitizers and symbolic protocol properties separately.
 
+### Adding a regression
+
+1. Write a deterministic Rust or Go test. Add one line to
+   [regressions.txt](scripts/regressions.txt) with the issue number, group,
+   test binary and exact test name, separated by whitespace. Put follow-ups
+   next to the original case. A new group needs a unique name and issue number.
+2. Check the selection and run it against the original behavior with the
+   test in place. Record the revision and the cases that fail.
+3. Rerun the same selection after the fix, then run `make test-sim` for all
+   groups, library tests and handover. Cases passing on both revisions provide
+   related coverage. Only a failure followed by a pass demonstrates the fix.
+
+For example, to review the observer and receive window groups together, run
+
+```sh
+SIM_CASES=7,flow-control ./src/sim/run_isolated.sh --list
+SIM_CASES=7,flow-control ./src/sim/run_isolated.sh --regressions-only
+```
+
 ## TCP handover
 
 `make test-sim` runs `./src/sim/run_isolated.sh`. The script copies freshly
@@ -85,8 +106,9 @@ temporary image it built on exit.
 
 | Option | Effect |
 | --- | --- |
-| `--handover-only` | Skip the library tests. Equivalent to `make test-handover`. |
-| `--regressions-only` | Run the selected behavior groups and exit before creating LANs. Equivalent to `make test-regressions`. |
+| `--list` | Validate the list and print the selection without building or starting containers. |
+| `--handover-only` | Skip the behavior groups and library tests. |
+| `--regressions-only` | Run the selected behavior groups and exit before creating LANs. |
 | `CONTAINER_ENGINE` | Select the engine executable. Defaults to `docker`. |
 | `SIM_IMAGE` | Reuse a local runtime image. The script still copies in the current binaries and test helper. |
 | `SIM_MOBILE_PROFILE=mobile` | Default. Apply 90 ms uplink delay with 20 ms jitter and a 512 kbit/s rate limit. If the kernel lacks netem, report the skipped shaping and still check the route change and MTU. |
@@ -101,7 +123,7 @@ Build the reusable runtime once to avoid rebuilding it on every run.
 
 ```sh
 docker build --target runtime -t mesh-sim-runtime:local src/sim
-SIM_IMAGE=mesh-sim-runtime:local make test-handover
+SIM_IMAGE=mesh-sim-runtime:local ./src/sim/run_isolated.sh --handover-only
 ```
 
 ### What a pass means

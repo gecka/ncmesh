@@ -1,92 +1,79 @@
 """Run named, bounded regressions in the isolated container. Never log peer data."""
 
 import argparse
+import json
+from pathlib import Path
+import re
 import subprocess
+import sys
 import time
 
 
-SERVICE = "ncmesh service::tests::"
-STREAM = "ncmesh stream::tests::"
-STORE = "ncmesh store::tests::"
-RELAY = "mesh_relay tests::"
-FED = "mesh_relay federation::routing_tests::"
-GO = "meshgo-tests "
-
-# Each row starts with the reported case, followed by related failure modes.
-CASES = {
-    ("observers", 7): [
-        SERVICE + "stalled_events_preserve_lifecycle_and_command_progress",
-        SERVICE + "stalled_observer_orders_closes_without_blocking_commands",
-        SERVICE + "stalled_observer_does_not_stop_a_second_peer",
-        SERVICE + "observer_overflow_ends_an_ordered_prefix_without_stopping_service",
-        STREAM + "peer_events_survive_a_full_raw_message_queue",
-    ],
-    ("discovery", 8): [
-        SERVICE + "discovery_backoff_and_nonce_matching",
-        SERVICE + "pending_capacity_does_not_spend_a_skipped_relays_retry",
-        SERVICE + "idle_registration_retries_only_unanswered_relays_once",
-        GO + "TestDiscoveryPreservesProbeDeadline",
-    ],
-    ("enrollment", 9): [
-        SERVICE + "enrollment_retries_after_invalid_assembly_and_full_capacity",
-        GO + "TestWrongInviteDoesNotConsumeToken",
-        "relay_node three_relay_mixed_udp_and_tcp_trunk_invite_enrollment_and_stream_mux",
-    ],
-    ("shutdown", 10): [
-        STREAM + "graceful_shutdown_delivers_tail_before_mux_stops",
-        STREAM + "lossy_and_reordered_udp_link_recovers_200k_stream_via_sack_and_rto",
-        "reconnect live_tcp_stream_survives_network_changes",
-    ],
-    ("flow-control", 11): [
-        STREAM + "mux_commits_once_per_accepted_batch_and_keeps_eof_final",
-        STREAM + "equal_ack_window_updates_follow_authenticated_record_order",
-        GO + "TestEqualACKRecordOrder",
-    ],
-    ("storage", 12): [
-        STORE + "concurrent_stores_publish_one_complete_seed",
-        STORE + "failed_publication_leaves_no_seed_and_invalid_seed_is_preserved",
-        GO + "TestConcurrentSeedPublication",
-        "ncmesh tests::check_ffi_layouts",
-        "ncmesh protobuf::tests::oversized_repeated_fields_fail_before_encoding",
-        "ncmesh tests::hub_growth_preserves_peer_indices_and_floors",
-    ],
-    ("trunks", 13): [
-        FED + "trunk_envelopes_authenticate_before_reassembly_and_fit_the_mtu",
-        "ncmesh tests::charging_two_frames_is_atomic_at_each_limit",
-        "ncmesh tests::trunk_budgets_limit_each_neighbor_and_share_global_counters",
-        RELAY + "split_frames_need_two_queue_slots",
-        FED + "reverse_bridge_allowance_recovers_on_expiry",
-    ],
-    ("rekey", 14): [
-        FED + "rekey_preserves_old_duplicates_and_independent_progress",
-        FED + "exhausted_sequence_leaves_replay_state_intact",
-        FED + "replay_ring_matches_a_sliding_set_across_wraps_and_jumps",
-        FED + "endpoint_replacement_and_fresh_udp_preference_agree_on_both_sides",
-    ],
-    ("federation", 15): [
-        FED + "handshake_limits_preserve_pending_work_and_consume_each_attempt_once",
-        FED + "loopback_relays_share_handshake_work_but_keep_distinct_routes",
-        FED + "pending_keys_need_signed_state_and_both_indexes_expire",
-        FED + "gossip_filters_each_transport_and_expires_unreachable_targets",
-        FED + "cached_and_fresh_presence_replies_share_fair_budgets_and_recover",
-        FED + "presence_refresh_is_bounded_and_advances_under_churn",
-        RELAY + "table_counts_refresh_on_maintenance_even_with_logging_disabled",
-    ],
-    ("workers", 16): [
-        STREAM + "accept_backoff_is_bounded_and_fatal_errors_propagate",
-        RELAY + "writer_error_closes_reader_and_releases_permits",
-        RELAY + "connector_abort_drops_the_reader",
-        RELAY + "relay_shutdown_joins_idle_clients",
-        "exit_after_messages receive_only_goal_exits_while_sender_keeps_sending",
-        GO + "TestSilentTCPRelay",
-    ],
-}
+MANIFEST = Path(__file__).with_name("regressions.txt")
+RUST_BINARIES = {"mesh_relay", "ncmesh", "relay_node", "reconnect", "exit_after_messages"}
 
 
-def run_case(case):
-    binary, name = case.split()
+def read_cases(path):
+    groups = {}
+    aliases = {}
+    seen = set()
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        fields = line.partition("#")[0].split()
+        if not fields:
+            continue
+        location = f"{path.name}:{number}"
+        if len(fields) != 4:
+            raise ValueError(f"{location}: expected issue, group, binary and test name")
+        issue, group, binary, name = fields
+        if not re.fullmatch(r"[1-9][0-9]*", issue) or not re.fullmatch(r"[a-z][a-z0-9-]*", group) or group == "all":
+            raise ValueError(f"{location}: invalid issue or group")
+        if binary not in RUST_BINARIES and binary != "meshgo-tests":
+            raise ValueError(f"{location}: unknown test binary {binary}")
+        if (binary, name) in seen:
+            raise ValueError(f"{location}: duplicate test {binary} {name}")
+        seen.add((binary, name))
+        key = group, issue
+        for label in key:
+            if aliases.setdefault(label, key) != key:
+                raise ValueError(f"{location}: conflicting group or issue {label}")
+        groups.setdefault(key, []).append((binary, name))
+    if not groups:
+        raise ValueError(f"{path.name}: empty test list")
+    return groups, aliases
+
+
+def select_cases(path, selection):
+    groups, aliases = read_cases(path)
+    if selection == "all":
+        return groups
+    selected = {}
+    for label in selection.split(","):
+        if label not in aliases:
+            raise ValueError(f"unknown group or issue {label!r}, use --list to see available cases")
+        key = aliases[label]
+        selected[key] = groups[key]
+    return selected
+
+
+def cargo_artifacts():
+    # Use the executables from this Cargo run, never stale files from target/.
+    programs = {}
+    for item in map(json.loads, sys.stdin):
+        if item["reason"] != "compiler-artifact" or not item["profile"]["test"] or not item["executable"]:
+            continue
+        name = item["target"]["name"]
+        if name in RUST_BINARIES:
+            programs[name] = item["executable"]
+    missing = RUST_BINARIES - programs.keys()
+    if missing:
+        sys.exit("Missing test binaries: " + ", ".join(sorted(missing)))
+    for name, program in programs.items():
+        print(name, program, sep="\t")
+
+
+def run_case(binary, name):
     if binary == "meshgo-tests":
-        args = ["-test.v", "-test.run", f"^{name}$"]
+        args = ["-test.v", "-test.run", f"^{re.escape(name)}$"]
         success = f"--- PASS: {name} "
     else:
         args = ["--exact", name, "--format", "pretty"]
@@ -106,29 +93,34 @@ def run_case(case):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--validate", action="store_true")
-    parser.add_argument("behaviors")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--validate", action="store_true")
+    mode.add_argument("--list", action="store_true")
+    mode.add_argument("--cargo-artifacts", action="store_true")
+    parser.add_argument("behaviors", nargs="?", default="all")
     args = parser.parse_args()
-    choices = {label: key for key in CASES for label in (key[0], str(key[1]))}
-    if args.behaviors == "all":
-        selected = CASES
-    else:
-        try:
-            selected = dict.fromkeys(choices[key] for key in args.behaviors.split(","))
-        except KeyError:
-            parser.error("select all, issue numbers 7–16 or " + ", ".join(name for name, _ in CASES))
+    if args.cargo_artifacts:
+        return cargo_artifacts()
+    try:
+        selected = select_cases(MANIFEST, args.behaviors)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     if args.validate:
         return
     failed = total = 0
-    for behavior, issue in selected:
-        for case in CASES[behavior, issue]:
+    for (behavior, issue), cases in selected.items():
+        for binary, name in cases:
+            if args.list:
+                print(issue, behavior, binary, name)
+                continue
             start = time.monotonic()
-            status = run_case(case)
+            status = run_case(binary, name)
             total += 1
             failed += status != "PASS"
-            print(f"{behavior} #{issue} {status} {case} ({time.monotonic() - start:.2f}s)", flush=True)
-    print(f"{len(selected)} behaviors, {total - failed}/{total} cases passed")
-    raise SystemExit(int(failed != 0))
+            print(f"{behavior} #{issue} {status} {binary} {name} ({time.monotonic() - start:.2f}s)", flush=True)
+    if not args.list:
+        print(f"{len(selected)} behaviors, {total - failed}/{total} cases passed")
+        raise SystemExit(int(failed != 0))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,57 @@
+# Issue  Group  Test binary  Exact test name
+
+7 observers ncmesh service::tests::stalled_events_preserve_lifecycle_and_command_progress
+7 observers ncmesh service::tests::stalled_observer_orders_closes_without_blocking_commands
+7 observers ncmesh service::tests::stalled_observer_does_not_stop_a_second_peer
+7 observers ncmesh service::tests::observer_overflow_ends_an_ordered_prefix_without_stopping_service
+7 observers ncmesh stream::tests::peer_events_survive_a_full_raw_message_queue
+
+8 discovery ncmesh service::tests::discovery_backoff_and_nonce_matching
+8 discovery ncmesh service::tests::pending_capacity_does_not_spend_a_skipped_relays_retry
+8 discovery ncmesh service::tests::idle_registration_retries_only_unanswered_relays_once
+8 discovery meshgo-tests TestDiscoveryPreservesProbeDeadline
+
+9 enrollment ncmesh service::tests::enrollment_retries_after_invalid_assembly_and_full_capacity
+9 enrollment meshgo-tests TestWrongInviteDoesNotConsumeToken
+9 enrollment relay_node three_relay_mixed_udp_and_tcp_trunk_invite_enrollment_and_stream_mux
+
+10 shutdown ncmesh stream::tests::graceful_shutdown_delivers_tail_before_mux_stops
+10 shutdown ncmesh stream::tests::lossy_and_reordered_udp_link_recovers_200k_stream_via_sack_and_rto
+10 shutdown reconnect live_tcp_stream_survives_network_changes
+
+11 flow-control ncmesh stream::tests::mux_commits_once_per_accepted_batch_and_keeps_eof_final
+11 flow-control ncmesh stream::tests::equal_ack_window_updates_follow_authenticated_record_order
+11 flow-control meshgo-tests TestEqualACKRecordOrder
+
+12 storage ncmesh store::tests::concurrent_stores_publish_one_complete_seed
+12 storage ncmesh store::tests::failed_publication_leaves_no_seed_and_invalid_seed_is_preserved
+12 storage meshgo-tests TestConcurrentSeedPublication
+12 storage ncmesh tests::check_ffi_layouts
+12 storage ncmesh protobuf::tests::oversized_repeated_fields_fail_before_encoding
+12 storage ncmesh tests::hub_growth_preserves_peer_indices_and_floors
+
+13 trunks mesh_relay federation::routing_tests::trunk_envelopes_authenticate_before_reassembly_and_fit_the_mtu
+13 trunks ncmesh tests::charging_two_frames_is_atomic_at_each_limit
+13 trunks ncmesh tests::trunk_budgets_limit_each_neighbor_and_share_global_counters
+13 trunks mesh_relay tests::split_frames_need_two_queue_slots
+13 trunks mesh_relay federation::routing_tests::reverse_bridge_allowance_recovers_on_expiry
+
+14 rekey mesh_relay federation::routing_tests::rekey_preserves_old_duplicates_and_independent_progress
+14 rekey mesh_relay federation::routing_tests::exhausted_sequence_leaves_replay_state_intact
+14 rekey mesh_relay federation::routing_tests::replay_ring_matches_a_sliding_set_across_wraps_and_jumps
+14 rekey mesh_relay federation::routing_tests::endpoint_replacement_and_fresh_udp_preference_agree_on_both_sides
+
+15 federation mesh_relay federation::routing_tests::handshake_limits_preserve_pending_work_and_consume_each_attempt_once
+15 federation mesh_relay federation::routing_tests::loopback_relays_share_handshake_work_but_keep_distinct_routes
+15 federation mesh_relay federation::routing_tests::pending_keys_need_signed_state_and_both_indexes_expire
+15 federation mesh_relay federation::routing_tests::gossip_filters_each_transport_and_expires_unreachable_targets
+15 federation mesh_relay federation::routing_tests::cached_and_fresh_presence_replies_share_fair_budgets_and_recover
+15 federation mesh_relay federation::routing_tests::presence_refresh_is_bounded_and_advances_under_churn
+15 federation mesh_relay tests::table_counts_refresh_on_maintenance_even_with_logging_disabled
+
+16 workers ncmesh stream::tests::accept_backoff_is_bounded_and_fatal_errors_propagate
+16 workers mesh_relay tests::writer_error_closes_reader_and_releases_permits
+16 workers mesh_relay tests::connector_abort_drops_the_reader
+16 workers mesh_relay tests::relay_shutdown_joins_idle_clients
+16 workers exit_after_messages receive_only_goal_exits_while_sender_keeps_sending
+16 workers meshgo-tests TestSilentTCPRelay

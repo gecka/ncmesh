@@ -18,7 +18,7 @@ tests start local UDP and TCP listeners on loopback.
 | `make test-go-parity` | Go race detector and cgo differential tests against the C archive |
 | `make test-c` | C tests with address and undefined behavior sanitizers |
 | `make check` | Runs `make lint`, `make test`, `make test-c` and `make test-go-parity` |
-| `make test-sim` | Run Rust library tests in a network-disabled container, then move a live peer between two LANs and back |
+| `make test-sim` | Run the [regression list](src/sim/scripts/regressions.txt) and Rust library suites in isolation, then move a live peer between two LANs and back |
 | `make protobuf` | Regenerate the bundled Gremlin codecs and Rust bindings from [the schemas](protobufs/mesh/) |
 | `make protobuf-go` | Regenerate the Go codecs with the pinned Gremlin Go compiler |
 | `make protobuf-py` | Regenerate the simulator’s Python relay messages using Gremlin |

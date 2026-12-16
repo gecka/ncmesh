@@ -2,15 +2,16 @@
 # Run local regressions and move a live peer between two isolated LANs.
 set -eEuo pipefail
 usage() {
-    echo "Usage: $0 [--handover-only|--regressions-only]"
-    echo "  SIM_CASES=observers,flow-control selects groups with --regressions-only (default all)"
+    echo "Usage: $0 [--list|--handover-only|--regressions-only]"
+    echo "  --list prints the selected tests without building or starting containers"
+    echo "  SIM_CASES=7,flow-control selects groups with --list or --regressions-only (default all)"
     echo "  CONTAINER_ENGINE=docker|podman  SIM_IMAGE=<local runtime image>"
     echo "  SIM_MOBILE_PROFILE=mobile|slow (slow requires kernel netem)"
 }
 if (( $# > 1 )); then usage >&2; exit 2; fi
 case "${1:-}" in
     --help|-h) usage; exit 0 ;;
-    ""|--handover-only|--regressions-only) ;;
+    ""|--list|--handover-only|--regressions-only) ;;
     *) usage >&2; exit 2 ;;
 esac
 case "${SIM_MOBILE_PROFILE:-mobile}" in
@@ -19,11 +20,16 @@ case "${SIM_MOBILE_PROFILE:-mobile}" in
 esac
 trap 'echo "Simulation stopped at line $LINENO" >&2' ERR
 cd "$(dirname "$0")/../.."
-if [[ ${1:-} == --regressions-only ]]; then
-    python3 src/sim/scripts/behavior_regressions.py --validate "${SIM_CASES:-all}"
-elif [[ -n ${SIM_CASES:-} ]]; then
-    echo "SIM_CASES requires --regressions-only" >&2
+regressions=src/sim/scripts/behavior_regressions.py
+if [[ ${1:-} == --list ]]; then
+    exec python3 "$regressions" --list -- "${SIM_CASES:-all}"
+fi
+if [[ ${1:-} != --regressions-only && -n ${SIM_CASES:-} ]]; then
+    echo "SIM_CASES requires --list or --regressions-only" >&2
     exit 2
+fi
+if [[ ${1:-} != --handover-only ]]; then
+    python3 "$regressions" --validate -- "${SIM_CASES:-all}"
 fi
 engine=${CONTAINER_ENGINE:-docker}
 prefix="ncmesh-roam-$$-$RANDOM"
@@ -52,17 +58,7 @@ if [[ ${1:-} != --handover-only ]]; then
     # Ask Cargo for the current executables so stale binaries in target/
     # cannot get selected. Only copy test programs into the isolated runner.
     tests=$(cargo test --locked --no-run --tests -p ncmesh -p mesh-relay -p mesh-node -p mesh-test --message-format=json-render-diagnostics |
-        python3 -c '
-import json, sys
-programs = {}
-required = {"mesh_relay", "ncmesh", "relay_node", "reconnect", "exit_after_messages"}
-for item in map(json.loads, sys.stdin):
-    if item["reason"] == "compiler-artifact" and item["profile"]["test"] and item["executable"] and item["target"]["name"] in required:
-        programs[item["target"]["name"]] = item["executable"]
-if set(programs) != required:
-    sys.exit("Missing test binaries")
-for name, path in programs.items():
-    print(name, path, sep="\t")')
+        python3 "$regressions" --cargo-artifacts)
     (cd src/shared/meshgo && CGO_ENABLED=0 GOWORK=off go test -c -o "$bin/meshgo-tests" .)
     runner=$("$engine" run -d --network none --cap-drop=ALL --tmpfs /tmp:rw,nosuid,nodev \
         "$image" sleep infinity)
@@ -72,9 +68,10 @@ for name, path in programs.items():
     done <<< "$tests"
     "$engine" cp "$bin/mesh-node" "$runner:/usr/local/bin/mesh-node"
     "$engine" cp "$bin/meshgo-tests" "$runner:/usr/local/bin/meshgo-tests"
-    "$engine" cp src/sim/scripts/behavior_regressions.py "$runner:/usr/local/bin/behavior_regressions.py"
+    "$engine" cp "$regressions" "$runner:/usr/local/bin/behavior_regressions.py"
+    "$engine" cp src/sim/scripts/regressions.txt "$runner:/usr/local/bin/regressions.txt"
     "$engine" exec -e NCMESH_TEST_NODE=/usr/local/bin/mesh-node "$runner" \
-        python3 /usr/local/bin/behavior_regressions.py "${SIM_CASES:-all}"
+        python3 /usr/local/bin/behavior_regressions.py -- "${SIM_CASES:-all}"
     if [[ ${1:-} == --regressions-only ]]; then exit 0; fi
     for name in ncmesh mesh_relay; do "$engine" exec "$runner" "$name" --quiet; done
 fi
