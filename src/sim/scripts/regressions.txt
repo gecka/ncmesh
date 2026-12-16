@@ -54,6 +54,7 @@
 12 storage meshgo-tests TestOwnedStoreDirectoriesRejectSymlinks
 12 storage meshgo-tests TestExistingSeedAndSharedDirectoryArePreserved
 
+13 trunks mesh_relay federation::routing_tests::rejected_trunk_batches_preserve_sequence_and_exact_cost
 13 trunks mesh_relay federation::routing_tests::trunk_envelopes_authenticate_before_reassembly_and_fit_the_mtu
 13 trunks ncmesh tests::charging_two_frames_is_atomic_at_each_limit
 13 trunks ncmesh tests::trunk_budgets_limit_each_neighbor_and_share_global_counters

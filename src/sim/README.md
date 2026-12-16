@@ -56,7 +56,7 @@ or skipped test, or a case exceeding 45 seconds. It suppresses raw test logs.
 | `shutdown` | #10 | Check EOF, interrupted writes, window recovery and a TCP handover with default and short keepalives. |
 | `flow-control` | #11 | Check retransmission and SACK accounting, control bursts, FIN and window ordering across sessions. |
 | `storage` | #12 | Check concurrent publication, Unix directory and file handling, shared directory permissions, FFI layouts, hub growth and encoding limits. |
-| `trunks` | #13 | Check authenticated reassembly, split charging and queue capacity, shared counters and bridge expiry. |
+| `trunks` | #13 | Check authenticated reassembly, exact charges for both frames, sequence continuity after rejection, queue capacity and bridge expiry. |
 | `rekey` | #14 | Check generations, duplicate rejection, sequence exhaustion, restart on the same address and transport preference on both peers. |
 | `federation` | #15 | Check key expiry, relay rotation, direct neighbors on a full graph, new registrations during refresh and maintenance with logging off. |
 | `workers` | #16 | Check accept retries, connector cleanup, server cancellation, idle shutdown, CLI exit under traffic and silent TCP recovery. |

@@ -81,6 +81,18 @@ pub struct TrunkEndpoint {
     pub is_tcp: bool,
 }
 
+impl TrunkEndpoint {
+    // All frames fit in the MTU, so the TCP length varint takes one or two bytes.
+    pub(crate) fn wire_bytes(self, len: usize) -> u32 {
+        len as u32
+            + if self.is_tcp {
+                1 + u32::from(len >= 128)
+            } else {
+                0
+            }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct OutboundTrunkPacket {
     pub dst: TrunkEndpoint,
@@ -1953,19 +1965,63 @@ impl FederationEngine {
         &mut self,
         ep: TrunkEndpoint,
         packet: &[u8],
+        admit: impl FnOnce(usize, u32) -> bool,
     ) -> Option<Vec<OutboundTrunkPacket>> {
         let id = self.neighbor_id(ep)?;
         if packet.is_empty() || packet.len() > UDP_CAP {
             return None;
         }
-        if packet.len() <= TRUNK_BODY {
-            return Some(vec![self.mac_packet(id, INNER_TRUNK, packet)?]);
+        let n = self.neighbors.get_mut(&id)?;
+        let count = packet.len().div_ceil(TRUNK_BODY);
+        let next = n.tx_data_seq.checked_add(count as u64)?;
+        // Size the actual protobufs, including a potentially short final
+        // fragment. No sequence is spent until the entire batch is admitted.
+        let mut frames = Vec::with_capacity(count);
+        let mut bytes = 0;
+        for (i, body) in packet.chunks(TRUNK_BODY).enumerate() {
+            let kind = match (count, i) {
+                (1, _) => INNER_TRUNK,
+                (_, 0) => INNER_HEAD,
+                _ => INNER_TAIL,
+            };
+            let message = pb::Control {
+                kind: kind.into(),
+                source: &self.local_short,
+                sequence: n.tx_data_seq + i as u64,
+                body,
+            }
+            .encode();
+            let size = pb::Authenticated {
+                message: &message,
+                mac: &[0; 32],
+            }
+            .encoded_len();
+            if size == 0 || size > UDP_CAP {
+                return None;
+            }
+            bytes += ep.wire_bytes(size);
+            frames.push(OutboundTrunkPacket {
+                dst: ep,
+                payload: message,
+            });
         }
-        let (head, tail) = packet.split_at(TRUNK_BODY);
-        Some(vec![
-            self.mac_packet(id, INNER_HEAD, head)?,
-            self.mac_packet(id, INNER_TAIL, tail)?,
-        ])
+        if !admit(count, bytes) {
+            return None;
+        }
+        for frame in &mut frames {
+            frame.payload = Self::authenticate(&n.tx_data_key, &frame.payload);
+        }
+        n.tx_data_seq = next;
+        Some(frames)
+    }
+
+    fn authenticate(key: &Secret<32>, message: &[u8]) -> Vec<u8> {
+        let mac = hmac_sha384(key.0.as_ref(), message);
+        pb::Authenticated {
+            message,
+            mac: &mac[..32],
+        }
+        .encode()
     }
 
     fn mac_packet(
@@ -1974,32 +2030,22 @@ impl FederationEngine {
         inner_kind: u8,
         body: &[u8],
     ) -> Option<OutboundTrunkPacket> {
+        debug_assert!(!is_data(inner_kind));
         let n = self.neighbors.get_mut(&neighbor_id)?;
-        let (key, counter) = if is_data(inner_kind) {
-            (&n.tx_data_key, &mut n.tx_data_seq)
-        } else {
-            (&n.tx_key, &mut n.tx_seq)
-        };
-        let seq = *counter;
-        *counter = seq.checked_add(1)?;
-
+        let next = n.tx_seq.checked_add(1)?;
         let message = pb::Control {
             kind: inner_kind.into(),
             source: &self.local_short,
-            sequence: seq,
+            sequence: n.tx_seq,
             body,
         }
         .encode();
-        let mac = hmac_sha384(key.0.as_ref(), &message);
-        let frame = pb::Authenticated {
-            message: &message,
-            mac: &mac[..32],
+        let payload = Self::authenticate(&n.tx_key, &message);
+        if payload.len() > UDP_CAP {
+            return None;
         }
-        .encode();
-        (frame.len() <= UDP_CAP).then_some(OutboundTrunkPacket {
-            dst: n.ep,
-            payload: frame,
-        })
+        n.tx_seq = next;
+        Some(OutboundTrunkPacket { dst: n.ep, payload })
     }
 
     fn on_mac_frame(
@@ -2979,6 +3025,62 @@ mod routing_tests {
         true
     }
 
+    #[tokio::test]
+    async fn rejected_trunk_batches_preserve_sequence_and_exact_cost() {
+        for is_tcp in [false, true] {
+            let mut a = test_relay();
+            let mut b = test_relay();
+            let ep = TrunkEndpoint {
+                addr: "127.0.0.1:42".parse().unwrap(),
+                is_tcp,
+            };
+            assert!(handshake(&mut a, &mut b, ep, 0));
+            let delayed = a.wrap_trunk(ep, b"first", |_, _| true).unwrap();
+            for size in [1, 60, 127, 128, TRUNK_BODY, TRUNK_BODY + 1, UDP_CAP] {
+                let body = vec![1; size];
+                let mut cost = None;
+                let before = a.neighbors[&b.local_id].tx_data_seq;
+                assert!(
+                    a.wrap_trunk(ep, &body, |count, bytes| {
+                        cost = Some((count, bytes));
+                        false
+                    })
+                    .is_none()
+                );
+                assert_eq!(a.neighbors[&b.local_id].tx_data_seq, before);
+                let frames = a.wrap_trunk(ep, &body, |_, _| true).unwrap();
+                let mut wire = Vec::new();
+                for frame in &frames {
+                    if is_tcp {
+                        ncmesh::write_relay_tcp_frame(&mut wire, &frame.payload)
+                            .await
+                            .unwrap();
+                    } else {
+                        wire.extend_from_slice(&frame.payload);
+                    }
+                    b.on_packet(ep, &frame.payload, &[], 1);
+                }
+                assert_eq!(cost, Some((frames.len(), wire.len() as u32)));
+                assert_eq!(
+                    a.neighbors[&b.local_id].tx_data_seq,
+                    before + frames.len() as u64
+                );
+            }
+            assert_eq!(
+                b.on_packet(ep, &delayed[0].payload, &[], 2),
+                Some(b"first".to_vec())
+            );
+            a.neighbors.get_mut(&b.local_id).unwrap().tx_data_seq = u64::MAX - 1;
+            assert!(
+                a.wrap_trunk(ep, &[0; UDP_CAP], |_, _| panic!(
+                    "cannot charge a partial batch"
+                ))
+                .is_none()
+            );
+            assert_eq!(a.neighbors[&b.local_id].tx_data_seq, u64::MAX - 1);
+        }
+    }
+
     #[test]
     fn restart_on_same_endpoint_retires_the_previous_neighbor() {
         let mut host = test_relay();
@@ -3276,7 +3378,7 @@ mod routing_tests {
         );
         for size in [1, TRUNK_BODY, TRUNK_BODY + 1, UDP_CAP] {
             let bytes = (0..size).map(|i| i as u8).collect::<Vec<_>>();
-            let packets = a.wrap_trunk(ep, &bytes).unwrap();
+            let packets = a.wrap_trunk(ep, &bytes, |_, _| true).unwrap();
             assert!(packets.iter().all(|p| p.payload.len() <= UDP_CAP));
             assert_eq!(packets.len(), size.div_ceil(TRUNK_BODY));
             let mut changed = packets[0].payload.clone();
@@ -3290,7 +3392,7 @@ mod routing_tests {
                 assert!(b.on_packet(ep, &p.payload, &[], 4).is_none());
             }
         }
-        assert!(a.wrap_trunk(ep, &[0; UDP_CAP + 1]).is_none());
+        assert!(a.wrap_trunk(ep, &[0; UDP_CAP + 1], |_, _| true).is_none());
         b.drain_outbox();
         let ping = a
             .mac_packet(b.local_id, INNER_PING, &pb::Ping { sent_ms: 5 }.encode())
@@ -3298,9 +3400,9 @@ mod routing_tests {
         // Simulate frames dropped after numbering. Even after losing a full
         // window, the first subsequent split packet must arrive intact.
         for _ in 0..Limits::replay_width() {
-            a.wrap_trunk(ep, &[1]).unwrap();
+            a.wrap_trunk(ep, &[1], |_, _| true).unwrap();
         }
-        let pieces = a.wrap_trunk(ep, &[7; UDP_CAP]).unwrap();
+        let pieces = a.wrap_trunk(ep, &[7; UDP_CAP], |_, _| true).unwrap();
         let mut charged = 0;
         let mut receive = |pkt: &OutboundTrunkPacket| {
             b.on_packet_with_budget(ep, &pkt.payload, &[], 5, |_| {
@@ -3311,10 +3413,10 @@ mod routing_tests {
         assert_eq!(receive(&pieces[0]), None);
         assert_eq!(receive(&pieces[1]), Some(vec![7; UDP_CAP]));
         assert_eq!(charged, 2);
-        let delayed = a.wrap_trunk(ep, &[8; UDP_CAP]).unwrap();
+        let delayed = a.wrap_trunk(ep, &[8; UDP_CAP], |_, _| true).unwrap();
         b.on_packet(ep, &delayed[0].payload, &[], 6);
         for _ in 0..160 {
-            let fresh = a.wrap_trunk(ep, &[1]).unwrap();
+            let fresh = a.wrap_trunk(ep, &[1], |_, _| true).unwrap();
             assert_eq!(b.on_packet(ep, &fresh[0].payload, &[], 7), Some(vec![1]));
         }
         assert_eq!(
@@ -3326,9 +3428,9 @@ mod routing_tests {
 
         // The last usable counter must agree on both sides and never wrap.
         a.neighbors.get_mut(&b.local_id).unwrap().tx_data_seq = u64::MAX - 1;
-        let last = a.wrap_trunk(ep, &[9]).unwrap();
+        let last = a.wrap_trunk(ep, &[9], |_, _| true).unwrap();
         assert_eq!(b.on_packet(ep, &last[0].payload, &[], 10), Some(vec![9]));
-        assert!(a.wrap_trunk(ep, &[9]).is_none());
+        assert!(a.wrap_trunk(ep, &[9], |_, _| true).is_none());
     }
 
     #[test]

@@ -14,7 +14,8 @@ Each relay authenticates incoming Trunk packets over UDP and TCP.
 Trunk packets above 1,120 bytes travel in two authenticated frames. Both
 must arrive before forwarding. Data and control use separate keys,
 counters and 256-frame replay windows. The originating relay charges
-the client circuit for every framed packet. Receiving relays charge
+the client circuit for every framed packet. A rejected batch consumes
+no sequence numbers. Receiving relays charge
 each authenticated frame to the immediate neighbor and the relay-wide
 budget, including the MAC and any TCP length prefix. A neighbor shares
 eight circuit allowances across its clients. One neighbor can create

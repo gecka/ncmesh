@@ -84,6 +84,19 @@ fn write_message<T>(
 
 include!("generated.rs");
 
+impl Authenticated<'_> {
+    /// Size of the complete Packet, including both protobuf length prefixes.
+    pub fn encoded_len(&self) -> usize {
+        let mut raw = RawAuthenticated {
+            message: self.message.into(),
+            mac: self.mac.into(),
+        };
+        // SAFETY: the borrowed spans outlive the call. A null output with
+        // zero capacity selects the same sizing pass used by write_message.
+        unsafe { mesh_pb_write_Authenticated(&mut raw, std::ptr::null_mut(), 0) }
+    }
+}
+
 pub fn encode_endpoint(addr: Option<SocketAddr>) -> Vec<u8> {
     let Some(a) = addr else { return Vec::new() };
     let port = u32::from(a.port());

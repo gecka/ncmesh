@@ -526,14 +526,11 @@ fn spawn_outbound_tcp_trunk(
     })
 }
 
-fn queue_trunk_frames(tx: &mpsc::Sender<Box<[u8]>>, frames: Vec<OutboundTrunkPacket>) -> bool {
-    let Ok(slots) = tx.try_reserve_many(frames.len()) else {
-        return false;
-    };
-    for (slot, frame) in slots.zip(frames) {
-        slot.send(frame.payload.into_boxed_slice());
-    }
-    true
+fn reserve_trunk_frames(
+    tx: &mpsc::Sender<Box<[u8]>>,
+    count: usize,
+) -> Option<mpsc::PermitIterator<'_, Box<[u8]>>> {
+    tx.try_reserve_many(count).ok()
 }
 
 impl RelayServer {
@@ -746,27 +743,40 @@ impl RelayServer {
         payload: &[u8],
         source: Option<(&ncmesh::RelaySlotSnapshot, u64)>,
     ) -> bool {
-        let Some(frames) = self.federation.wrap_trunk(dst, payload) else {
-            return false;
+        let tx = if dst.is_tcp {
+            let Some(tx) = self.tcp_trunk_sender(dst.addr) else {
+                return false;
+            };
+            Some(tx.clone())
+        } else {
+            None
         };
-        if let Some((source, now)) = source {
-            let bytes = frames
-                .iter()
-                .map(|frame| frame.payload.len() as u32 + if dst.is_tcp { 2 } else { 0 })
-                .sum();
-            if !self
-                .state
-                .charge_trunk_source(source, frames.len() as u32, bytes, now)
+        let mut slots = None;
+        let frames = self.federation.wrap_trunk(dst, payload, |count, bytes| {
+            if let Some(tx) = &tx {
+                slots = reserve_trunk_frames(tx, count);
+                if slots.is_none() {
+                    return false;
+                }
+            }
+            if let Some((source, now)) = source
+                && !self
+                    .state
+                    .charge_trunk_source(source, count as u32, bytes, now)
             {
                 self.stats.rejected.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
-        }
-        if dst.is_tcp {
-            let Some(tx) = self.tcp_trunk_sender(dst.addr) else {
-                return false;
-            };
-            return queue_trunk_frames(tx, frames);
+            true
+        });
+        let Some(frames) = frames else {
+            return false;
+        };
+        if let Some(slots) = slots {
+            for (slot, frame) in slots.zip(frames) {
+                slot.send(frame.payload.into_boxed_slice());
+            }
+            return true;
         }
         for frame in frames {
             if !self.send_trunk_bytes(frame.dst, &frame.payload).await {
@@ -987,7 +997,7 @@ impl RelayServer {
         datagram: &[u8],
         now: u64,
     ) -> Option<Vec<u8>> {
-        let bytes = datagram.len() as u32 + if ep.is_tcp { 2 } else { 0 };
+        let bytes = ep.wire_bytes(datagram.len());
         self.federation
             .on_packet_with_budget(ep, datagram, &self.live_clients, now, |neighbor| {
                 let budget = self
@@ -1659,22 +1669,15 @@ mod tests {
     #[tokio::test]
     async fn split_frames_need_two_queue_slots() {
         let (tx, mut rx) = mpsc::channel(2);
-        let frames = || {
-            (0..2)
-                .map(|i| OutboundTrunkPacket {
-                    dst: TrunkEndpoint {
-                        addr: "127.0.0.1:42".parse().unwrap(),
-                        is_tcp: true,
-                    },
-                    payload: vec![i],
-                })
-                .collect()
-        };
         tx.try_send(vec![3].into_boxed_slice()).unwrap();
-        assert!(!queue_trunk_frames(&tx, frames()));
+        assert!(reserve_trunk_frames(&tx, 2).is_none());
         assert_eq!(rx.len(), 1);
         rx.try_recv().unwrap();
-        assert!(queue_trunk_frames(&tx, frames()));
+        // Releasing an uncharged batch returns both slots.
+        drop(reserve_trunk_frames(&tx, 2).unwrap());
+        for slot in reserve_trunk_frames(&tx, 2).unwrap() {
+            slot.send(vec![1].into_boxed_slice());
+        }
         assert_eq!(rx.len(), 2);
     }
 
