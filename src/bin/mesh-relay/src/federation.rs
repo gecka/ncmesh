@@ -165,17 +165,18 @@ fn verify_auth<const N: usize>(
     sender: &NodeId,
     local: &NodeId,
     nonce: &[u8; 16],
-    reply: Option<&[u8; 16]>,
+    domain: &[u8],
+    responder_nonce: &[u8],
 ) -> Option<AuthenticatedPeer<N>> {
     let s = pb::Signed::read(blob)?;
     let a = pb::Auth::read(s.message)?;
-    if a.signer != sender.as_bytes() || a.nonce != nonce {
+    if a.domain != domain
+        || a.signer != sender.as_bytes()
+        || a.peer != local.as_bytes()
+        || a.nonce != nonce
+        || a.responder_nonce != responder_nonce
+    {
         return None;
-    }
-    match reply {
-        Some(n) if a.domain == RESP && a.peer == local.as_bytes() && a.responder_nonce == n => {}
-        None if a.domain == INIT && a.peer.is_empty() && a.responder_nonce.is_empty() => {}
-        _ => return None,
     }
     let key = enroll_key_check(s.public_key.try_into().ok()?, sender, local).ok()?;
     if !verified(&key, &s) {
@@ -234,13 +235,12 @@ impl SourceWork {
 }
 
 struct OutboundHandshake {
-    answered_cookie: bool,
     init_nonce: [u8; 16],
     ek: [u8; KEM_EK_SIZE],
     dk: KemDecapsKey,
     started_ms: u64,
     resp_sender_id: Option<NodeId>,
-    resp_nonce: [u8; 16],
+    resp_nonce: Option<[u8; 16]>,
     resp_parts: [Option<Vec<u8>>; AUTH_CHUNKS],
 }
 
@@ -1081,13 +1081,12 @@ impl FederationEngine {
         self.outbound_hs.insert(
             ep,
             OutboundHandshake {
-                answered_cookie: false,
                 init_nonce,
                 ek,
                 dk,
                 started_ms: now_ms,
                 resp_sender_id: None,
-                resp_nonce: [0u8; 16],
+                resp_nonce: None,
                 resp_parts: Default::default(),
             },
         );
@@ -1453,7 +1452,7 @@ impl FederationEngine {
         };
         let bucket = now_ms / COOKIE_BUCKET_MS;
         let needed = pb::NeighborCookie {
-            node: hello.node,
+            node: self.local_id.as_bytes(),
             nonce: &nonce,
             bucket,
             cookie: &[0; 48],
@@ -1473,7 +1472,7 @@ impl FederationEngine {
         let tag = self.cookie_tag(bucket, ep, &sender_id, &nonce);
 
         let reply = pb::NeighborCookie {
-            node: hello.node,
+            node: self.local_id.as_bytes(),
             nonce: &nonce,
             bucket,
             cookie: &tag,
@@ -1492,28 +1491,34 @@ impl FederationEngine {
         let Some(cookie) = pb::NeighborCookie::read(d) else {
             return;
         };
+        let Some(listener) = node(cookie.node) else {
+            return;
+        };
+        if !self.relay_allowed(&listener) || !self.can_accept_dynamic_subnet(ep, listener) {
+            return;
+        }
         let Some(hs) = self.outbound_hs.get_mut(&ep) else {
             return;
         };
-        if hs.answered_cookie
-            || cookie.node != self.local_id.as_bytes()
-            || cookie.nonce != hs.init_nonce
-            || cookie.cookie.len() != 48
+        if hs.resp_sender_id.is_some() || cookie.nonce != hs.init_nonce || cookie.cookie.len() != 48
         {
             return;
         }
-        hs.answered_cookie = true;
+        // Sign exactly one challenge per attempt. Its MAC covers the listener's
+        // time bucket, observed endpoint, transport, dialer ID and nonce.
+        hs.resp_sender_id = Some(listener);
         let init_nonce = hs.init_nonce;
         let ek = hs.ek;
 
         let transcript = pb::Auth {
             domain: INIT,
             signer: self.local_id.as_bytes(),
+            peer: listener.as_bytes(),
             nonce: &init_nonce,
+            responder_nonce: cookie.cookie,
             kem: &ek,
             udp: &encode_endpoint(self.adv_udp),
             tcp: &encode_endpoint(self.adv_tcp),
-            ..Default::default()
         }
         .encode();
         let Some(blob) = signed(&self.local_seed, &transcript, self.local_pk.as_bytes()) else {
@@ -1643,7 +1648,8 @@ impl FederationEngine {
             kem: ek,
             udp: peer_adv_udp,
             tcp: peer_adv_tcp,
-        }) = verify_auth::<KEM_EK_SIZE>(&blob, &sender_id, &self.local_id, &init_nonce, None)
+        }) =
+            verify_auth::<KEM_EK_SIZE>(&blob, &sender_id, &self.local_id, &init_nonce, INIT, &ctag)
         else {
             return;
         };
@@ -1751,17 +1757,13 @@ impl FederationEngine {
         let Some(hs) = self.outbound_hs.get_mut(&ep) else {
             return;
         };
-        if hs.init_nonce != init_nonce {
+        if hs.init_nonce != init_nonce
+            || hs.resp_sender_id != Some(sender_id)
+            || hs.resp_nonce.is_some_and(|nonce| nonce != resp_nonce)
+        {
             return;
         }
-        if let Some(prev_id) = hs.resp_sender_id {
-            if prev_id != sender_id || hs.resp_nonce != resp_nonce {
-                return;
-            }
-        } else {
-            hs.resp_sender_id = Some(sender_id);
-            hs.resp_nonce = resp_nonce;
-        }
+        hs.resp_nonce = Some(resp_nonce);
         hs.resp_parts[idx] = Some(frame.payload.to_vec());
         if hs.resp_parts.iter().any(Option::is_none) {
             return;
@@ -1782,7 +1784,8 @@ impl FederationEngine {
             &sender_id,
             &self.local_id,
             &init_nonce,
-            Some(&resp_nonce),
+            RESP,
+            &resp_nonce,
         )
         else {
             return;
@@ -3023,6 +3026,80 @@ mod routing_tests {
         }
         client.drain_outbox();
         true
+    }
+
+    #[test]
+    fn auth_init_requires_the_signed_listener_and_current_cookie() {
+        let mut dialer = test_relay();
+        let mut listener = test_relay();
+        let ep = TrunkEndpoint {
+            addr: "127.0.0.1:42".parse().unwrap(),
+            is_tcp: false,
+        };
+        dialer.start_handshake(ep, 0);
+        let hello = dialer.drain_outbox().pop().unwrap();
+        listener.on_packet(ep, &hello.payload, &[], 0);
+        let cookie = listener.drain_outbox().pop().unwrap();
+        dialer.on_packet(ep, &cookie.payload, &[], 0);
+        let frames = dialer.drain_outbox();
+        assert_eq!(frames.len(), AUTH_CHUNKS);
+        dialer.on_packet(ep, &cookie.payload, &[], 1);
+        assert!(dialer.drain_outbox().is_empty());
+
+        let nonce = dialer.outbound_hs[&ep].init_nonce;
+        let id = dialer.local_id;
+        let tag = listener.cookie_tag(0, ep, &id, &nonce);
+        let blob: Vec<_> = frames
+            .iter()
+            .flat_map(|frame| {
+                pb::AuthInit::read(&frame.payload)
+                    .unwrap()
+                    .payload
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        let matches = |recipient: NodeId, challenge: &[u8]| {
+            verify_auth::<KEM_EK_SIZE>(&blob, &id, &recipient, &nonce, INIT, challenge).is_some()
+        };
+        assert!(matches(listener.local_id, &tag));
+        assert!(!matches(test_relay().local_id, &tag));
+        let moved = TrunkEndpoint {
+            addr: "127.0.0.1:43".parse().unwrap(),
+            ..ep
+        };
+        for (bucket, path) in [
+            (1, ep),
+            (0, moved),
+            (0, TrunkEndpoint { is_tcp: true, ..ep }),
+        ] {
+            let other = listener.cookie_tag(bucket, path, &id, &nonce);
+            assert!(!matches(listener.local_id, &other));
+        }
+        // A genuine exchange can finish across a bucket boundary.
+        for frame in &frames {
+            listener.on_packet(ep, &frame.payload, &[], COOKIE_BUCKET_MS);
+        }
+        assert_eq!(listener.neighbor_id(ep), Some(id));
+        for reply in listener.drain_outbox() {
+            dialer.on_packet(ep, &reply.payload, &[], COOKIE_BUCKET_MS);
+        }
+        assert_eq!(dialer.neighbor_id(ep), Some(listener.local_id));
+        let now = 3 * COOKIE_BUCKET_MS;
+        listener.neighbors.get_mut(&id).unwrap().last_rx_ms = now;
+        listener.on_tick(&[], now);
+        assert!(listener.consumed.is_empty());
+        assert!(!listener.verify_cookie(0, &tag, ep, &id, &nonce, now));
+        for frame in frames {
+            listener.on_packet(ep, &frame.payload, &[], now);
+        }
+        assert_eq!(listener.neighbor_id(ep), Some(id));
+        assert!(listener.neighbors[&id].previous.is_none());
+        let data = dialer.wrap_trunk(ep, b"ok", |_, _| true).unwrap();
+        assert_eq!(
+            listener.on_packet(ep, &data[0].payload, &[], now),
+            Some(b"ok".to_vec())
+        );
     }
 
     #[tokio::test]

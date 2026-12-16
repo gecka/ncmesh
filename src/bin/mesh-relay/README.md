@@ -4,6 +4,11 @@ Mesh peers use `mesh-relay` for UDP/TCP forwarding and endpoint discovery.
 Each relay has its own federation signing key. Pass `--state-dir` to keep its
 relay ID across restarts. Endpoint session keys stay with the two peers.
 
+Relays establish a trunk independently of peer pairing. The dialing relay
+signs the listener ID, the path-bound cookie, its nonce and a temporary
+ML-KEM encapsulation key. The listener checks the cookie and signature,
+then signs its reply with both IDs, both nonces and the KEM ciphertext.
+
 A relay verifies client return-routability with `HELLO` / `CHALLENGE` cookies,
 maintains 30-second circuit bindings capped per client IP (`--per-ip`), and
 returns peer circuits and observed UDP addresses in `PEERS`. Federated relays

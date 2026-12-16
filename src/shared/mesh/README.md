@@ -392,6 +392,12 @@ omitted), signed client-presence home-relay authenticity, strict `hop_ttl`
 transit decrement and termination, and end-to-end session authentication and
 secrecy across compromised relays while the decryption key remains private.
 
+`proofs/neighbor.spthy` covers the separate relay-to-relay handshake. Each
+dialer signs the listener ID and the cookie issued for its path and time
+bucket. The model checks that one attempt cannot be accepted for a different
+listener, path or bucket. It assumes uncompromised relay keys. Rust checks
+cookie expiry and rejects duplicates within the valid interval.
+
 `proofs/trunk.spthy` models a receive slot in two key generations. It
 checks hop authentication under an explicit key reveal rule, acceptance
 at most once per slot, and a trace that uses the same sequence number
@@ -445,7 +451,7 @@ PATH=$PWD/build/tools/tamarin:$PWD/build/tools/maude:$PATH make symbolic
 | `make smoke` | The same plus the vacuity checks; this is the one to run before a push | 40 to 60 minutes |
 | `make prove-relay-reports` | Checks the C contracts and runtime guards for relay reports with smoke tests | about 20 minutes |
 | `make prove WP_FCT=mesh_slot_open,mesh_session_open` | Proves only the named functions, for work in progress | a minute or two |
-| `make symbolic` | Checks all 10 Tamarin models (`handshake`, `path`, `relay`, `lifecycle`, `enroll`, `introduction`, `stream`, `observations`, `federation`, `trunk`). Defaults to a 16 GB heap limit | Depends on proof search, especially the three-relay witness |
+| `make symbolic` | Checks all 11 Tamarin models (`handshake`, `path`, `relay`, `lifecycle`, `enroll`, `introduction`, `stream`, `observations`, `federation`, `trunk`, `neighbor`). Defaults to a 16 GB heap limit | Depends on proof search, especially the three-relay witness |
 
 The run succeeds only if it ends with `Proved goals: N / N` and exit status
 0. Settings, all overridable on the command line:

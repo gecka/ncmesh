@@ -159,7 +159,7 @@ prove-trunk:
 TAMARIN ?= tamarin-prover
 TAMARIN_RTS ?= -N8 -M16G
 TAMARIN_DERIV_TIMEOUT ?= 90
-SYMBOLIC_MODELS ?= handshake path relay lifecycle enroll introduction stream observations federation trunk
+SYMBOLIC_MODELS ?= handshake path relay lifecycle enroll introduction stream observations federation trunk neighbor
 
 symbolic: | $(BUILD)/tmp
 	@: > $(BUILD)/symbolic.log
@@ -175,6 +175,8 @@ symbolic: | $(BUILD)/tmp
 			$(BUILD)/$$m.symbolic.log || { echo "SYMBOLIC PROOF INCOMPLETE"; exit 1; }; \
 		required=""; witnesses=""; \
 		case "$$m" in \
+			neighbor) required="bound_listener_and_cookie single_context_per_attempt"; \
+				witnesses="distinct_relays_authenticate" ;; \
 			enroll) required="public_probe_does_not_authorize_another_peer public_id_alone_cannot_enroll private_contact_key_requires_disclosure verified_push_requires_contact invite_enrollment_authenticates_authorized_caller stored_pin_matches_sealed_contact"; \
 				witnesses="honest_invite_enrollment_and_session invite_probe_is_public saved_two_key_contact_can_reconnect" ;; \
 			introduction) required="sealed_introduction_origin introduction_key_secrecy caller_key_confidential_in_introduction caller_encryption_key_confidential private_share_stays_private"; \

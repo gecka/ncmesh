@@ -1,0 +1,60 @@
+theory Mesh_Neighbor
+begin
+
+/*
+  Relay-to-relay AuthInit, separate from private peer enrollment. The network
+  chooses the recipient ID and cookie presented to the dialer. A listener
+  recomputes its MAC for the observed transport path and time bucket. Each
+  outbound attempt signs at most one cookie. Fragment assembly, clock checks
+  and duplicate suppression within a bucket are checked in Rust.
+*/
+builtins: signing, hashing
+functions: cookie/2
+
+rule Create_Relay:
+  let id = h(pk(~sk)) in
+  [ Fr(~sk), Fr(~secret) ]
+  -->
+  [ !Relay(id,~sk,~secret), Out(<id,pk(~sk)>) ]
+
+rule Start:
+  [ !Relay(a,sk,secret), Fr(~n), Fr(~ek) ]
+  -->
+  [ Dial(a,sk,~n,~ek), Out(<a,~n>) ]
+
+rule Challenge:
+  let c = cookie(secret,<path,bucket,a,n>) in
+  [ !Relay(b,sk,secret), In(<path,bucket,a,n>) ]
+  --[ Issued(b,path,bucket,a,n,c) ]->
+  [ Out(<b,n,c>) ]
+
+rule Sign_Init:
+  let m = <'init',a,b,n,c,ek> in
+  [ Dial(a,sk,n,ek), In(<b,n,c>) ]
+  --[ SignedInit(a,b,n,c,ek) ]->
+  [ Out(<m,sign(m,sk)>) ]
+
+rule Check_Init:
+  let c = cookie(secret,<path,bucket,a,n>)
+      m = <'init',a,b,n,c,ek>
+  in
+  [ !Relay(b,sk,secret), !Relay(a,ak,other),
+    In(<path,bucket,m,sign(m,ak)>) ]
+  --[ CheckedInit(a,b,path,bucket,n,c,ek) ]->
+  []
+
+lemma bound_listener_and_cookie:
+  "All a b path epoch n c ek #i. CheckedInit(a,b,path,epoch,n,c,ek)@i ==>
+     (Ex #j #k. Issued(b,path,epoch,a,n,c)@j & SignedInit(a,b,n,c,ek)@k &
+                 j < k & k < i)"
+
+lemma single_context_per_attempt:
+  "All a b d p q x y n c f ek g #i #j.
+     CheckedInit(a,b,p,x,n,c,ek)@i & CheckedInit(a,d,q,y,n,f,g)@j ==>
+     b = d & p = q & x = y & ek = g"
+
+lemma distinct_relays_authenticate:
+  exists-trace
+  "Ex a b p x n c ek #i. CheckedInit(a,b,p,x,n,c,ek)@i & not (a = b)"
+
+end
