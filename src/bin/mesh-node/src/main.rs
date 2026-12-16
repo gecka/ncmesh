@@ -512,6 +512,7 @@ async fn main() -> Result<()> {
             let send_enabled = send_message.is_some();
             let mut send_ticker =
                 tokio::time::interval(Duration::from_millis(send_interval_ms.max(20)));
+            send_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut goal_met_at: Option<tokio::time::Instant> = None;
 
             loop {
@@ -528,6 +529,17 @@ async fn main() -> Result<()> {
                             tokio::time::sleep_until(deadline).await;
                         }
                     }, if goal_met_at.is_some() => break,
+                    _ = send_ticker.tick(), if send_enabled => {
+                        if let Some(msg) = &send_message {
+                            for st in handle.all_statuses().await {
+                                if st.connected
+                                    && let Err(err) = handle.send_message(st.peer_id, msg.as_bytes().to_vec()).await
+                                {
+                                    warn!("send_message to {} failed: {err}", st.peer_id);
+                                }
+                            }
+                        }
+                    }
                     maybe_ev = events.recv() => {
                         let Some(ev) = maybe_ev else { break; };
                         match ev {
@@ -568,17 +580,7 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
-                    _ = send_ticker.tick(), if send_enabled => {
-                        if let Some(msg) = &send_message {
-                            for st in handle.all_statuses().await {
-                                if st.connected
-                                    && let Err(err) = handle.send_message(st.peer_id, msg.as_bytes().to_vec()).await
-                                {
-                                    warn!("send_message to {} failed: {err}", st.peer_id);
-                                }
-                            }
-                        }
-                    }
+
                 }
             }
 
@@ -716,7 +718,7 @@ async fn main() -> Result<()> {
                         };
                     }
                     maybe_ev = pass_events.recv() => {
-                        let Some(ev) = maybe_ev else { break Ok(()); };
+                        let Some(ev) = maybe_ev else { break Err(anyhow!("mesh proxy event stream closed unexpectedly")); };
                         match ev {
                             MeshEvent::PeerConnected { peer_id, transport } => {
                                 info!("target station {peer_id} connected ({transport:?})");

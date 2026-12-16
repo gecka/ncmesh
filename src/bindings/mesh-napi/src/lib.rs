@@ -644,6 +644,15 @@ unsafe extern "C" fn napi_open_tunnel_json(env: napi_env, info: napi_callback_in
 
             {
                 let mut guard = ctx.tunnels.lock().unwrap();
+                if guard
+                    .get(&target_id)
+                    .is_some_and(|entry| entry.tasks.iter().any(JoinHandle::is_finished))
+                    && let Some(entry) = guard.remove(&target_id)
+                {
+                    for task in entry.tasks {
+                        task.abort();
+                    }
+                }
                 if let Some(existing) = guard.get_mut(&target_id)
                     && (!args.open_normfs || existing.normfs_listen_addr.is_some())
                 {
@@ -661,30 +670,36 @@ unsafe extern "C" fn napi_open_tunnel_json(env: napi_env, info: napi_callback_in
                 .local_addr()
                 .map_err(|e| format!("local_addr failed: {e}"))?;
 
-            let mut tasks = Vec::new();
-            let mux_web = ctx.mux.clone();
-            tasks.push(tokio::spawn(async move {
-                let _ =
-                    proxy_tcp_listener(web_listener, mux_web, target_id, PORT_WEB, max_conns).await;
-            }));
-
-            let normfs_listen_addr = if args.open_normfs {
-                let nf_listener = TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .map_err(|e| format!("failed to bind loopback NormFS proxy: {e}"))?;
-                let nf_addr = nf_listener
-                    .local_addr()
-                    .map_err(|e| format!("local_addr failed: {e}"))?;
-                let mux_nf = ctx.mux.clone();
-                tasks.push(tokio::spawn(async move {
-                    let _ =
-                        proxy_tcp_listener(nf_listener, mux_nf, target_id, PORT_NORMFS, max_conns)
-                            .await;
-                }));
-                Some(nf_addr)
+            // Bind every requested port before starting any listener.
+            let normfs_listener = if args.open_normfs {
+                Some(
+                    TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .map_err(|e| format!("failed to bind loopback NormFS proxy: {e}"))?,
+                )
             } else {
                 None
             };
+            let normfs_listen_addr = normfs_listener
+                .as_ref()
+                .map(TcpListener::local_addr)
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            let mut tasks = Vec::new();
+            for (listener, port) in [
+                (Some(web_listener), PORT_WEB),
+                (normfs_listener, PORT_NORMFS),
+            ] {
+                let Some(listener) = listener else { continue };
+                let mux = ctx.mux.clone();
+                tasks.push(tokio::spawn(async move {
+                    if let Err(e) =
+                        proxy_tcp_listener(listener, mux, target_id, port, max_conns).await
+                    {
+                        eprintln!("mesh tunnel listener stopped: {e}");
+                    }
+                }));
+            }
 
             let tunnel_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
             let entry = TunnelEntry {

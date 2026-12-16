@@ -221,6 +221,19 @@ struct OutboundTcpTrunk {
     task: tokio::task::JoinHandle<()>,
 }
 
+impl Drop for OutboundTcpTrunk {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl OutboundTcpTrunk {
+    async fn stop(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
+}
+
 struct OutboundTcpFrame {
     peer_addr: SocketAddr,
     len: usize,
@@ -392,7 +405,7 @@ async fn tcp_client_worker(
     let peer_canon = canonicalize_socket_addr(peer_addr);
     let _ = stream.set_nodelay(true);
     let (raw_reader, raw_writer) = stream.into_split();
-    let mut reader = BufReader::with_capacity(32 * 1024, raw_reader);
+
     let (out_tx, mut out_rx) = mpsc::channel::<Box<[u8]>>(TCP_CLIENT_TX_QUEUE);
 
     let _ip_permit = ip_permit;
@@ -411,6 +424,7 @@ async fn tcp_client_worker(
     }
 
     let read_packets = async {
+        let mut reader = BufReader::with_capacity(32 * 1024, raw_reader);
         let mut buf = [0u8; UDP_CAP];
         while let Ok(Ok(Some(len))) = tokio::time::timeout(
             RELAY_TCP_IDLE_TIMEOUT,
@@ -476,9 +490,9 @@ fn spawn_outbound_tcp_trunk(
             };
             let _ = stream.set_nodelay(true);
             let (raw_reader, raw_writer) = stream.into_split();
-            let mut reader = BufReader::with_capacity(32 * 1024, raw_reader);
 
             let read_packets = async {
+                let mut reader = BufReader::with_capacity(32 * 1024, raw_reader);
                 let mut rx_buf = [0u8; UDP_CAP];
                 while let Ok(Ok(Some(len))) = tokio::time::timeout(
                     RELAY_TCP_IDLE_TIMEOUT,
@@ -1237,7 +1251,7 @@ impl RelayServer {
             .replace_seeds(&resolved.udp, &resolved.tcp, self.now_ms())
         {
             if let Some(conn) = self.outbound_tcp_trunks.remove(&addr) {
-                conn.task.abort();
+                conn.stop().await;
             }
         }
         self.on_federation_tick().await;
@@ -1267,13 +1281,13 @@ impl RelayServer {
         self.trunk_budgets
             .retain(|id, _| self.federation.has_neighbor(id));
         self.flush_federation_io(now).await;
-        self.outbound_tcp_trunks.retain(|addr, conn| {
-            if self.federation.wants_tcp(*addr) {
-                return true;
-            }
-            conn.task.abort();
-            false
-        });
+        let retired: Vec<_> = self
+            .outbound_tcp_trunks
+            .extract_if(|addr, _| !self.federation.wants_tcp(*addr))
+            .collect();
+        for (_, conn) in retired {
+            conn.stop().await;
+        }
     }
 
     fn log_periodic_stats(&self) {
@@ -1330,6 +1344,7 @@ impl RelayServer {
         }
 
         tokio::pin!(shutdown);
+        let mut listener_result = Ok(());
         let mut tx_buf = [0u8; UDP_CAP];
         let mut out_tcp_rx = self
             .out_tcp_in_rx
@@ -1359,12 +1374,14 @@ impl RelayServer {
         {
             let sock = Arc::clone(&self.sockets[0].socket);
             let mut rx_buf = [0u8; UDP_CAP + 1];
+            let mut udp_retry = None;
             loop {
                 tokio::select! {
                     _ = &mut shutdown => {
                         break;
                     }
-                    res = sock.recv_from(&mut rx_buf) => {
+                    _ = async { tokio::time::sleep_until(udp_retry.unwrap()).await }, if udp_retry.is_some() => udp_retry = None,
+                    res = sock.recv_from(&mut rx_buf), if udp_retry.is_none() => {
                         match res {
                             Ok((len, peer_addr)) => {
                                 self.handle_datagram(
@@ -1376,6 +1393,7 @@ impl RelayServer {
                             }
                             Err(err) => {
                                 warn!("UDP recv_from error: {err}");
+                                udp_retry=Some(tokio::time::Instant::now()+Duration::from_millis(100));
                             }
                         }
                     }
@@ -1399,12 +1417,12 @@ impl RelayServer {
             }
         } else {
             let (ev_tx, mut ev_rx) = mpsc::channel::<InboundEvent>(2048);
-            let mut tasks = Vec::new();
+            let mut tasks = tokio::task::JoinSet::new();
 
             for (idx, bound) in self.sockets.iter().enumerate() {
                 let sock = Arc::clone(&bound.socket);
                 let sender = ev_tx.clone();
-                tasks.push(tokio::spawn(async move {
+                tasks.spawn(async move {
                     let mut buf = [0u8; UDP_CAP + 1];
                     loop {
                         match sock.recv_from(&mut buf).await {
@@ -1421,10 +1439,11 @@ impl RelayServer {
                             }
                             Err(err) => {
                                 warn!("UDP recv_from error on socket {idx}: {err}");
+                                tokio::time::sleep(Duration::from_millis(100)).await;
                             }
                         }
                     }
-                }));
+                });
             }
 
             let mut acceptors = tokio::task::JoinSet::new();
@@ -1440,14 +1459,17 @@ impl RelayServer {
                     let stats_ref = Arc::clone(&self.stats);
                     acceptors.spawn(async move {
                         let mut workers = tokio::task::JoinSet::new();
+                        let mut delay = Duration::ZERO;
                         loop {
                             let accepted = tokio::select! {
+                                biased;
                                 _ = sender.closed() => break,
                                 Some(_) = workers.join_next(), if !workers.is_empty() => continue,
                                 result = listener.accept() => result,
                             };
                             match accepted {
                                 Ok((stream, peer_addr)) => {
+                                    delay = Duration::ZERO;
                                     let Some(ip_permit) = ip_lim.try_acquire(peer_addr) else {
                                         stats_ref.rejected.fetch_add(1, Ordering::Relaxed);
                                         debug!(
@@ -1478,14 +1500,16 @@ impl RelayServer {
                                 }
                                 Err(err) => {
                                     warn!("TCP accept error on listener {tcp_idx}: {err}");
+                                    delay = ncmesh::stream::accept_retry_delay(err,delay)?;
                                     tokio::select! {
                                         _ = sender.closed() => break,
-                                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                                        _ = tokio::time::sleep(delay) => {}
                                     }
                                 }
                             }
                         }
                         workers.shutdown().await;
+                        Ok::<_, io::Error>(())
                     });
                 }
             }
@@ -1494,6 +1518,10 @@ impl RelayServer {
             loop {
                 tokio::select! {
                     _ = &mut shutdown => {
+                        break;
+                    }
+                    Some(stopped) = acceptors.join_next(), if !acceptors.is_empty() => {
+                        listener_result=stopped.context("TCP accept task failed").and_then(|r| r.context("TCP listener failed"));
                         break;
                     }
                     maybe_ev = ev_rx.recv() => {
@@ -1555,20 +1583,23 @@ impl RelayServer {
                 }
             }
             ev_rx.close();
-            for task in tasks {
-                task.abort();
-                let _ = task.await;
+            tasks.shutdown().await;
+            while let Some(stopped) = acceptors.join_next().await {
+                listener_result = listener_result.and(
+                    stopped
+                        .context("TCP accept task failed")
+                        .and_then(|r| r.context("TCP listener failed")),
+                );
             }
-            while acceptors.join_next().await.is_some() {}
             self.tcp_clients.clear();
             self.stats.active_tcp_conns.store(0, Ordering::Relaxed);
         }
 
         for (_, conn) in self.outbound_tcp_trunks.drain() {
-            conn.task.abort();
-            let _ = conn.task.await;
+            conn.stop().await;
         }
         self.log_periodic_stats();
+        listener_result?;
         info!("mesh-relay shutting down cleanly");
         Ok(self.stats.snapshot())
     }
