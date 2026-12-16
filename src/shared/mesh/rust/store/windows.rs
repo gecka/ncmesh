@@ -21,8 +21,8 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::{
         CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        MoveFileW, OPEN_ALWAYS, READ_CONTROL, WRITE_DAC,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, MoveFileW, OPEN_ALWAYS, READ_CONTROL, WRITE_DAC,
     },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
@@ -164,10 +164,10 @@ pub(super) fn ensure_dir(path: &Path, kind: Directory) -> io::Result<()> {
     let mut options = fs::OpenOptions::new();
     options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
     if repair {
-        // Exclusive access keeps SetSecurityInfo from propagating to children,
-        // which may include an independently managed seed directory.
+        // Attribute-only opens do not enforce sharing. Request directory read
+        // access so exclusive sharing prevents propagation to existing children.
         options
-            .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)
             .share_mode(0);
     } else {
         options.access_mode(FILE_READ_ATTRIBUTES);

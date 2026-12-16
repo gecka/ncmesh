@@ -97,9 +97,9 @@ func ensureDir(dir string, kind directoryKind) error {
 	access := uint32(windows.FILE_READ_ATTRIBUTES)
 	share := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE)
 	if repair {
-		// Exclusive access keeps SetSecurityInfo from propagating the change
-		// into existing children, including a nested external seed directory.
-		access |= windows.READ_CONTROL | windows.WRITE_DAC
+		// Attribute-only opens do not enforce sharing. Request directory read
+		// access so exclusive sharing prevents propagation to existing children.
+		access |= windows.FILE_LIST_DIRECTORY | windows.READ_CONTROL | windows.WRITE_DAC
 		share = 0
 	}
 	h, err := windows.CreateFile(p, access, share, nil, windows.OPEN_EXISTING,
