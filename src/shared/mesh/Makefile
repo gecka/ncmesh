@@ -159,18 +159,26 @@ prove-trunk:
 TAMARIN ?= tamarin-prover
 TAMARIN_RTS ?= -N8 -M16G
 TAMARIN_DERIV_TIMEOUT ?= 30
+SYMBOLIC_MODELS ?= handshake path relay lifecycle enroll stream observations federation trunk
 
 symbolic: | $(BUILD)/tmp
 	@: > $(BUILD)/symbolic.log
-	for m in handshake path relay lifecycle enroll stream observations federation trunk; do \
+	for m in $(SYMBOLIC_MODELS); do \
 		$(TAMARIN) --derivcheck-timeout=$(TAMARIN_DERIV_TIMEOUT) --prove proofs/$$m.spthy \
 			--output=$(BUILD)/$$m.proof.spthy +RTS $(TAMARIN_RTS) -RTS \
 			> $(BUILD)/$$m.symbolic.log 2>&1 || { cat $(BUILD)/$$m.symbolic.log; exit 1; }; \
 		cat $(BUILD)/$$m.symbolic.log >> $(BUILD)/symbolic.log; \
 		sed -n '/summary of summaries/,$$p' $(BUILD)/$$m.symbolic.log; \
 		grep -q "verified" $(BUILD)/$$m.symbolic.log || exit 1; \
-		! grep -qE "falsified|analysis incomplete|wellformedness check failed" \
+		! grep -q "falsified" $(BUILD)/$$m.symbolic.log || { echo "SYMBOLIC PROPERTY FALSIFIED"; exit 1; }; \
+		! grep -qE "analysis incomplete|wellformedness check failed" \
 			$(BUILD)/$$m.symbolic.log || { echo "SYMBOLIC PROOF INCOMPLETE"; exit 1; }; \
+		if [ "$$m" = enroll ]; then \
+			for lemma in public_probe_does_not_authorize_another_peer public_id_alone_cannot_enroll; do \
+				grep -Fq "$$lemma (all-traces): verified" $(BUILD)/$$m.symbolic.log || \
+					{ echo "Missing verified admission property $$lemma"; exit 1; }; \
+			done; \
+		fi; \
 	done
 
 clean:

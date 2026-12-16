@@ -296,12 +296,48 @@ lemma honest_invite_enrollment_and_session:
    & not (Ex id #r. RevealMeshKey(id) @r)
    & not (Ex b v #r. RevealInvite(b, v) @r)"
 
-lemma honest_open_id_enrollment_and_session:
+// A fresh invite probe is visible in plaintext. Merely checking K(idB)
+// would be vacuous evidence of a packet observation because provisioning
+// also publishes the ID. The invite itself stays out of the probe.
+lemma invite_probe_is_public:
   exists-trace
-  "Ex idA idB vkA vkB sid root #i #j.
+  "Ex idC idB inv en p q #s #seen.
+     CallerStartedInviteEnroll(idC, idB, inv, en) @s
+   & K(<p, q, <'enroll_probe', en, idC, idB>>) @seen
+   & s < seen
+   & not (Ex id #r. RevealMeshKey(id) @r)
+   & not (Ex b v #r. RevealInvite(b, v) @r)"
+
+// A newly provisioned peer A must not complete a session with B solely
+// by supplying B's public ID after seeing C's invite probe. Require both
+// endpoints to commit the same session. Open admission is in scope.
+lemma public_probe_does_not_authorize_another_peer:
+  all-traces
+  "not (Ex idC idB inv enC p q idA vkA seedA vkB enA sid root
+           #c #seen #new #k #s #i #j.
+     CallerStartedInviteEnroll(idC, idB, inv, enC) @c
+   & K(<p, q, <'enroll_probe', enC, idC, idB>>) @seen
+   & NodeCreated(idA, vkA, seedA) @new
+   & K(idB) @k
+   & CallerStartedOpenEnroll(idA, idB, enA) @s
+   & CallerCommittedPin(idA, idB, vkB, sid, root) @i
+   & TargetCommittedOpenPin(idB, idA, vkA, sid, root) @j
+   & c < seen & seen < new & new < k & k < s & s < i & i < j
+   & not (idA = idC)
+   & not (Ex v #a. InviteSharedWith(idB, idA, v) @a)
+   & not (Ex id #r. RevealMeshKey(id) @r)
+   & not (Ex b v #r. RevealInvite(b, v) @r))"
+
+// Even without the earlier probe, public knowledge of B must not be a
+// credential. Invite-based commits are checked separately below.
+lemma public_id_alone_cannot_enroll:
+  all-traces
+  "All idA idB vkA vkB sid root #i #j.
      CallerCommittedPin(idA, idB, vkB, sid, root) @i
    & TargetCommittedOpenPin(idB, idA, vkA, sid, root) @j
-   & not (Ex id #r. RevealMeshKey(id) @r)"
+     ==> (Ex v #a. InviteSharedWith(idB, idA, v) @a & a < j)
+       | (Ex id #r. RevealMeshKey(id) @r & r < j)
+       | (Ex b v #r. RevealInvite(b, v) @r & r < j)"
 
 lemma enroll_cookie_proves_return_routability:
   "All idB p_cli idS vkS en #i.

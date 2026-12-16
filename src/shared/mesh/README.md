@@ -355,6 +355,14 @@ against compromise of another signing subkey, enrollment cookie
 return-routability, self-certifying `NodeId == H(pk)` key-substitution
 resistance (plus the `R2` negative-control witness when the hash check is
 omitted), and single-use invite authentication and burn-after-R1.
+The enrollment policy checks require prior authorization even when the target
+enables open enrollment. One check covers a new peer joining after another
+peer's plaintext probe becomes visible. The other covers every source of a
+public ID. Both use the target's durable pin after R1 as the point of admission.
+Publishing an ID at provisioning already makes it public in this model, so
+the probe establishes observation order without proving first disclosure.
+The current open policy contradicts these requirements. The model omits saved
+peers and explicitly configured allowlists.
 `proofs/stream.spthy` models protobuf stream multiplexing (ports 1 and 2), proving per-stream and per-port data/reply authenticity and
 isolation, role-parity collision freedom, tombstone duplicate-SYN rejection
 (plus the negative-control witness when tombstones are omitted), and
