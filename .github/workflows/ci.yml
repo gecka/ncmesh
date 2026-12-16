@@ -104,3 +104,7 @@ jobs:
           done
           python3 -m py_compile src/sim/scripts/wan_impair.py
           docker compose -f src/sim/compose.yaml config --quiet
+
+      - name: Run isolated Docker regressions and TCP handover
+        if: matrix.runner == 'ubuntu-24.04'
+        run: make test-sim

@@ -854,6 +854,8 @@ struct QuerySchedule {
 
 struct InboundTcpRelayFrame {
     relay_addr: SocketAddr,
+    // TCP framing requires at least five bytes. Zero signals a replacement
+    // connection and triggers a new registration for just this relay.
     len: usize,
     buf: [u8; UDP_CAP],
 }
@@ -874,11 +876,19 @@ fn spawn_tcp_relay_connector(
     relay_addr: SocketAddr,
     mut out_rx: mpsc::Receiver<Box<[u8]>>,
     in_tx: mpsc::Sender<InboundTcpRelayFrame>,
+    keepalive: Duration,
 ) -> tokio::task::JoinHandle<()> {
     use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
 
     let relay_canon = canonicalize_socket_addr(relay_addr);
+    // Discovery requests expect a reply even for an idle peer. A silently
+    // disconnected socket can keep accepting writes for minutes. Allow a
+    // keepalive interval and a response grace period before redialing.
+    let read_timeout = keepalive
+        .saturating_add(Duration::from_secs(3))
+        .min(RELAY_TCP_IDLE_TIMEOUT);
     tokio::spawn(async move {
+        let mut reconnecting = false;
         loop {
             if out_rx.is_closed() {
                 return;
@@ -893,10 +903,28 @@ fn spawn_tcp_relay_connector(
                     if out_rx.is_closed() {
                         return;
                     }
+                    reconnecting = true;
                     while out_rx.try_recv().is_ok() {}
                     continue;
                 }
             };
+            if reconnecting {
+                // Pending writes belong to the old registration. Re-query
+                // immediately instead of waiting for the next refresh.
+                while out_rx.try_recv().is_ok() {}
+                if in_tx
+                    .send(InboundTcpRelayFrame {
+                        relay_addr: relay_canon,
+                        len: 0,
+                        buf: [0; UDP_CAP],
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            reconnecting = true;
             let _ = stream.set_nodelay(true);
             let (raw_reader, raw_writer) = stream.into_split();
             // Own each half inside the corresponding future. A completed
@@ -904,11 +932,9 @@ fn spawn_tcp_relay_connector(
             let read = async {
                 let mut reader = BufReader::with_capacity(32 * 1024, raw_reader);
                 let mut buf = [0; UDP_CAP];
-                while let Ok(Ok(Some(len))) = tokio::time::timeout(
-                    RELAY_TCP_IDLE_TIMEOUT,
-                    read_relay_tcp_frame(&mut reader, &mut buf),
-                )
-                .await
+                while let Ok(Ok(Some(len))) =
+                    tokio::time::timeout(read_timeout, read_relay_tcp_frame(&mut reader, &mut buf))
+                        .await
                 {
                     if in_tx
                         .send(InboundTcpRelayFrame {
@@ -1131,9 +1157,17 @@ fn is_non_routable_special_ip(ip: IpAddr) -> bool {
                 || v4.is_broadcast()
                 || v4.is_link_local()
                 || o[0] == 0
+                || o[0] >= 240
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
         }
         IpAddr::V6(v6) => {
-            v6.is_unspecified() || v6.is_multicast() || (v6.segments()[0] & 0xffc0) == 0xfe80
+            let seg = v6.segments();
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xff80) == 0xfe80
+                || seg[0] == 0x2002
+                || seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0]
+                || seg[..3] == [0x64, 0xff9b, 1]
         }
     }
 }
@@ -1324,7 +1358,12 @@ impl MeshService {
             let tcp_canon = canonicalize_socket_addr(tcp_relay_raw);
             if let std::collections::hash_map::Entry::Vacant(v) = tcp_connectors.entry(tcp_canon) {
                 let (out_tx, out_rx) = mpsc::channel::<Box<[u8]>>(TCP_RELAY_TX_QUEUE);
-                let task = spawn_tcp_relay_connector(tcp_canon, out_rx, tcp_in_tx.clone());
+                let task = spawn_tcp_relay_connector(
+                    tcp_canon,
+                    out_rx,
+                    tcp_in_tx.clone(),
+                    config.discovery_keepalive_interval,
+                );
                 v.insert(TcpRelayConnector {
                     tx: out_tx,
                     task,
@@ -1568,7 +1607,12 @@ impl MeshService {
             }
             std::collections::hash_map::Entry::Vacant(v) => {
                 let (out_tx, out_rx) = mpsc::channel::<Box<[u8]>>(TCP_RELAY_TX_QUEUE);
-                let task = spawn_tcp_relay_connector(canon, out_rx, self.tcp_in_tx.clone());
+                let task = spawn_tcp_relay_connector(
+                    canon,
+                    out_rx,
+                    self.tcp_in_tx.clone(),
+                    self.config.discovery_keepalive_interval,
+                );
                 v.insert(TcpRelayConnector {
                     tx: out_tx,
                     task,
@@ -1692,7 +1736,12 @@ impl MeshService {
             return false;
         }
         let (out_tx, out_rx) = mpsc::channel::<Box<[u8]>>(TCP_RELAY_TX_QUEUE);
-        let task = spawn_tcp_relay_connector(canon, out_rx, self.tcp_in_tx.clone());
+        let task = spawn_tcp_relay_connector(
+            canon,
+            out_rx,
+            self.tcp_in_tx.clone(),
+            self.config.discovery_keepalive_interval,
+        );
         self.tcp_connectors.insert(
             canon,
             TcpRelayConnector {
@@ -1793,7 +1842,7 @@ impl MeshService {
             for tr in tcp_to_open {
                 self.ensure_peer_tcp_connector(tr);
             }
-            if !refresh {
+            if !refresh && self.peers[idx].durable_committed {
                 return Ok(target_id);
             }
         } else if addr.invite.is_none() && !self.config.allowed_peer_ids.contains(&target_id) {
@@ -3909,7 +3958,7 @@ impl MeshService {
             }
             Command::ConnectAddress { address, resp } => {
                 let res = self.register_target_address(*address, now);
-                if res.is_ok() {
+                if res.is_ok() && !self.intake_paused() {
                     self.send_relay_hellos(now).await;
                     self.drive_connects_and_upgrades(now).await;
                     self.poll_all_peers(now).await;
@@ -3926,7 +3975,9 @@ impl MeshService {
                     push_unique_sock(&mut self.config.relays, addr);
                     self.ensure_udp_relay(addr);
                 }
-                self.send_relay_hellos(now).await;
+                if !self.intake_paused() {
+                    self.send_relay_hellos(now).await;
+                }
                 let _ = resp.send(());
                 false
             }
@@ -4043,6 +4094,14 @@ impl MeshService {
                     if let Some(frame) = maybe_tcp
                         && self.tcp_connectors.contains_key(&frame.relay_addr)
                     {
+                        if frame.len == 0 {
+                            let ep = RelayEndpointKey { addr: frame.relay_addr, is_tcp: true };
+                            self.pending_queries.retain(|(relay, _), _| *relay != ep);
+                            self.discovery_retries.retain(|(relay, _), _| *relay != ep);
+                            self.relay_rtt_ms.remove(&ep);
+                            self.send_relay_hellos(self.now_ms()).await;
+                            continue;
+                        }
                         let pkt = &frame.buf[..frame.len];
                         if let Some(kind) = RelayDatagramKind::classify(pkt) {
                             self.handle_relay_packet(frame.relay_addr, true, pkt, kind).await;
@@ -4176,6 +4235,40 @@ mod tests {
                 .all(|(ep, _)| ep.addr == lost.local_addr().unwrap())
         );
         assert!(pending.values().any(|q| q.sent_at_ms == 400));
+    }
+
+    #[tokio::test]
+    async fn pending_capacity_does_not_spend_a_skipped_relays_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        let addr = relay.local_addr().unwrap();
+        cfg.relays.push(addr);
+        let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
+        let ep = RelayEndpointKey {
+            addr,
+            is_tcp: false,
+        };
+        for n in 0..MAX_PENDING_QUERIES {
+            svc.pending_queries.insert(
+                (ep, (n as u128).to_be_bytes()),
+                PendingRelayQuery {
+                    target_peer_id: NodeId::ZERO,
+                    sent_at_ms: 0,
+                    bound: false,
+                },
+            );
+        }
+        let pair = (ep, NodeId::ZERO);
+        svc.send_relay_hellos(100).await;
+        assert!(svc.discovery_retries[&pair].last_ms.is_none());
+        svc.pending_queries.remove(&(ep, [0; 16]));
+        svc.send_relay_hellos(101).await;
+        assert_eq!(svc.discovery_retries[&pair].last_ms, Some(101));
+        assert_eq!(svc.pending_queries.len(), MAX_PENDING_QUERIES);
+        svc.known_relays.clear();
+        svc.send_relay_hellos(102).await;
+        assert!(svc.pending_queries.is_empty() && svc.discovery_retries.is_empty());
     }
 
     #[tokio::test]

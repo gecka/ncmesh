@@ -130,3 +130,118 @@ async fn closing_responder_can_restart_on_a_new_port_while_the_initiator_stays_u
     host.shutdown().await;
     worker.await.unwrap();
 }
+
+// Keep the peer, mux, identity and advertised relay endpoint unchanged.
+// The relay observes a new client address and port on each handover.
+#[tokio::test]
+async fn live_tcp_stream_survives_network_changes() -> anyhow::Result<()> {
+    use mesh_relay::{RelayConfig, RelayServer};
+    use ncmesh::service::PeerConfig;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::{mpsc, oneshot};
+    let bind = "127.0.0.1:0".parse()?;
+    let relay = RelayServer::bind(RelayConfig {
+        listen_addrs: vec![bind],
+        tcp_listen_addrs: vec![bind, "[::1]:0".parse()?],
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await?;
+    let udp = relay.local_addrs()[0];
+    let addrs = relay.tcp_local_addrs();
+    assert_ne!(addrs[0].is_ipv4(), addrs[1].is_ipv4());
+    let (stop, done) = oneshot::channel();
+    let relay_task = tokio::spawn(relay.run(async move {
+        let _ = done.await;
+    }));
+
+    let proxy = TcpListener::bind(bind).await?;
+    let endpoint = proxy.local_addr()?;
+    let (change, mut changes) = mpsc::channel::<bool>(1);
+    let (online, mut connected) = mpsc::channel(1);
+    let network = tokio::spawn(async move {
+        let mut retired = Vec::new();
+        for index in 0..3 {
+            let (mut client, _) = proxy.accept().await.unwrap();
+            let mut upstream = TcpStream::connect(addrs[index % 2]).await.unwrap();
+            online.send(index).await.unwrap();
+            tokio::select! {
+                silent = changes.recv() => match silent {
+                    // Simulate the old network disappearing without FIN or RST.
+                    Some(true) => retired.push((client, upstream)),
+                    Some(false) => {},
+                    None => break,
+                },
+                _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => break,
+            }
+        }
+    });
+    let a = tempdir()?;
+    let b = tempdir()?;
+    let pa = DurableStore::open(a.path())?.load_or_generate_identity()?.1;
+    let pb = DurableStore::open(b.path())?.load_or_generate_identity()?.1;
+    let mut ca = MeshServiceConfig::new(a.path(), "[::1]:0".parse()?);
+    ca.tcp_relays.push(endpoint);
+    let mut cb = MeshServiceConfig::new(b.path(), bind);
+    cb.relays.push(udp);
+    for (cfg, public_key) in [(&mut ca, pb), (&mut cb, pa)] {
+        cfg.peers.push(PeerConfig {
+            public_key,
+            direct_addr: None,
+            name: None,
+        });
+        cfg.relay_only = true;
+        cfg.auto_upgrade_direct = false;
+        cfg.discovery_fast_interval = Duration::from_millis(100);
+        cfg.discovery_keepalive_interval = Duration::from_millis(300);
+        cfg.direct_keepalive_interval = Duration::from_millis(300);
+        cfg.direct_dead_timeout = Duration::from_millis(900);
+    }
+    let (client, rx, worker) = MeshService::start(ca).await?;
+    let (dialer, _) = MeshStreamMux::new(client.clone(), rx);
+    let (host, rx, server_task) = MeshService::start(cb).await?;
+    let (server, _) = MeshStreamMux::new(host.clone(), rx);
+    let mut listener = server.listen(7).await?;
+    let target = host.local_node_id();
+    let mut tx = tokio::time::timeout(Duration::from_secs(8), dialer.connect(target, 7)).await??;
+    let (id, mut rx) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await?
+        .unwrap();
+    assert_eq!(id, client.local_node_id());
+    for (i, silent) in [None, Some(false), Some(true)].into_iter().enumerate() {
+        if let Some(silent) = silent {
+            change.send(silent).await?;
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(6), connected.recv())
+                .await
+                .unwrap_or_else(|_| panic!("no TCP reconnect after network change {i}")),
+            Some(i)
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let message = vec![i as u8; 8192];
+            let mut copy = vec![0; message.len()];
+            tx.write_all(&message).await.unwrap();
+            rx.read_exact(&mut copy).await.unwrap();
+            assert_eq!(copy, message);
+            rx.write_u8(40 + i as u8).await.unwrap();
+            assert_eq!(tx.read_u8().await.unwrap(), 40 + i as u8);
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no bidirectional stream progress on network {i}"));
+        assert!(
+            matches!(client.peer_status(target).await.unwrap().transport,Some(TransportKind::RelayedTcp {relay,..}) if relay==endpoint)
+        );
+    }
+    drop(change);
+    network.await?;
+    dialer.shutdown().await;
+    server.shutdown().await;
+    client.shutdown().await;
+    host.shutdown().await;
+    worker.await?;
+    server_task.await?;
+    let _ = stop.send(());
+    relay_task.await??;
+    Ok(())
+}

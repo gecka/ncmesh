@@ -93,3 +93,10 @@ prove-protobuf: check-protobuf
 			-DREPORT="$(CURDIR)/target/gremlin-wp/$$schema-$$side.json" \
 			-P $(GREMLIN_DIR)/integration-test/verify/verify_$$side.cmake; \
 	done
+
+.PHONY: test-sim test-handover
+test-sim:
+	./src/sim/run_isolated.sh
+
+test-handover:
+	./src/sim/run_isolated.sh --handover-only

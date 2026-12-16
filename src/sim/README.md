@@ -4,6 +4,30 @@ End-to-end Docker / Podman topology simulator verifying `mesh` + `mesh-relay` ac
 
 Unlike loopback unit tests, every subnet is created with `--internal` and zero host routes: endpoints can only communicate across subnets by traversing their subnet's multi-homed `router-*` container and the simulated `172.28.0.0/24` WAN.
 
+## Isolated regressions and TCP handover
+
+Run `make test-sim` from the workspace root on Linux with Docker,
+or `CONTAINER_ENGINE=podman make test-sim` with Podman. Cargo builds
+the Rust libraries and command-line tools on the host. A container with
+networking disabled runs the `ncmesh` and `mesh-relay` library tests.
+The remaining steps exercise a live network change. Use
+`make test-handover` to run only the network change. Set
+`SIM_IMAGE=localhost/mesh-sim:latest` to reuse an existing simulator
+image. The test copies freshly built debug binaries into three temporary
+containers. It uses two internal bridge networks, `10.194.1.0/24` and
+`10.194.2.0/24`. Leave these subnets free while the test runs.
+
+Both peers use TCP to reach the same relay. Only the mobile peer gets
+`NET_ADMIN` to change its route inside the container. The test removes
+its original network, checks the source address of the new TCP socket,
+and waits for four more messages in each direction without restarting
+either peer. It removes its containers and networks on exit. Linux CI
+runs this test on each pull request.
+
+For stream continuity across a clean disconnect and a silent link loss,
+run `cargo test -p mesh-test --test reconnect`. The loopback test keeps
+one stream open across both changes and checks payloads in both directions.
+
 ## Simulated Network Topology
 
 ```mermaid
