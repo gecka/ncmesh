@@ -100,10 +100,16 @@ relay=$prefix-relay
 fixed=$prefix-fixed
 mobile=$prefix-mobile
 "$engine" network connect --ip 10.194.2.10 "$prefix-2" "$relay"
+# Keep copied programs outside /state. Docker cp can write beneath a tmpfs mount.
+handover=/usr/local/bin/tcp_handover.py
 for id in "$relay" "$mobile"; do
-    "$engine" cp src/sim/scripts/tcp_handover.py "$id:/state/tcp_handover.py"
+    "$engine" cp src/sim/scripts/tcp_handover.py "$id:$handover"
+    "$engine" exec "$id" test -r "$handover" || {
+        echo "Handover helper is unreadable in $id at $handover" >&2
+        exit 1
+    }
 done
-"$engine" exec -d "$relay" python3 /state/tcp_handover.py server >/dev/null
+"$engine" exec -d "$relay" python3 "$handover" server >/dev/null
 "$engine" exec -d "$relay" mesh-relay --tcp-listen 0.0.0.0:47621 >/dev/null
 for peer in "$mobile" "$fixed"; do
     "$engine" exec "$peer" mesh-node keygen --state-dir /state --out-contact /state/local.contact >/dev/null
@@ -187,7 +193,7 @@ check_path() {
     echo "Confirmed path updates on both peers, stable socket and 24 further messages each way"
 }
 start_change
-"$engine" exec "$mobile" python3 /state/tcp_handover.py switch "${SIM_MOBILE_PROFILE:-mobile}"
+"$engine" exec "$mobile" python3 "$handover" switch "${SIM_MOBILE_PROFILE:-mobile}"
 check_path 10.194.2.30
 # Lose the serving interface entirely and return to the original LAN.
 start_change
