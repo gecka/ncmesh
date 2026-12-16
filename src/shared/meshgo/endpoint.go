@@ -226,6 +226,13 @@ func (e *Endpoint) Close() error {
 	return e.store.lock.Close()
 }
 
+func (e *Endpoint) forgetPeer(id ID) {
+	delete(e.peers, id)
+	for _, r := range e.relays {
+		delete(r.schedules, id)
+	}
+}
+
 func (e *Endpoint) peerFor(id ID, pinned bool) *peer {
 	if id == e.local.id || id == (ID{}) {
 		return nil
@@ -306,7 +313,7 @@ func (e *Endpoint) Connect(ctx context.Context, address string, direct ...string
 		p.waiters--
 		if !p.pinned && p.waiters == 0 && p.current == nil {
 			clear(p.outbound)
-			delete(e.peers, p.id)
+			e.forgetPeer(p.id)
 			e.reconfigure()
 		}
 	}()
@@ -479,22 +486,22 @@ func (e *Endpoint) run() {
 }
 
 func (e *Endpoint) send(r route, p *w.Packet) { e.transmit(r, p.Marshal()) }
-func (e *Endpoint) transmit(r route, raw []byte) {
+func (e *Endpoint) transmit(r route, raw []byte) bool {
 	if e.closed || !r.addr.IsValid() || len(raw) == 0 {
-		return
+		return false
 	}
 	forward := r.relayed()
 	if forward {
 		raw = (&w.Packet{Forward: &w.Forward{Ttl: 4, Circuit: r.circuit[:], Inner: raw}}).Marshal()
 		r.circuit = [16]byte{}
 		if e.relays[r] == nil {
-			return
+			return false
 		}
 	} else if e.relayOnly && e.relays[r] == nil {
-		return
+		return false
 	}
 	if len(raw) > mtu {
-		return
+		return false
 	}
 	if r.tcp {
 		if relay := e.relays[r]; relay != nil {
@@ -503,10 +510,12 @@ func (e *Endpoint) transmit(r route, raw []byte) {
 				if forward && relay.health == 0 {
 					relay.health = 1
 				}
+				return true
 			default:
 			}
 		}
-	} else {
-		e.socket.WriteToUDPAddrPort(raw, r.addr)
+		return false
 	}
+	_, err := e.socket.WriteToUDPAddrPort(raw, r.addr)
+	return err == nil
 }

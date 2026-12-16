@@ -15,7 +15,7 @@ type challenge struct {
 
 func (e *Endpoint) tick(p *peer, now time.Time) {
 	if !p.pinned && p.waiters == 0 && p.hs == nil && p.current == nil && now.Sub(p.lastHeard) > 15*time.Second {
-		delete(e.peers, p.id)
+		e.forgetPeer(p.id)
 		if len(p.targets) > 0 {
 			e.reconfigure()
 		}

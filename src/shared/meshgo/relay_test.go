@@ -8,6 +8,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	w "github.com/norma-core/ncmesh/src/shared/meshgo/internal/wire"
 )
 
 // The far end accepts every TCP write but sends nothing. Use virtual
@@ -71,4 +73,87 @@ func TestSilentTCPRelay(t *testing.T) {
 			}
 		}
 	})
+}
+
+func discoveryEndpoint(t *testing.T) (*Endpoint, *relay) {
+	t.Helper()
+	path := route{addr: netip.MustParseAddrPort("127.0.0.1:1234"), tcp: true}
+	r := &relay{route: path, scope: map[ID]bool{{}: true}, pending: make(map[[16]byte]lookup), out: make(chan []byte, 64)}
+	e := &Endpoint{relays: map[route]*relay{path: r}, peers: make(map[ID]*peer)}
+	if err := e.timers.defaults(); err != nil {
+		t.Fatal(err)
+	}
+	return e, r
+}
+
+func TestDiscoveryBackoffPerTarget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, r := discoveryEndpoint(t)
+		now := time.Now()
+		fast := e.timers.DiscoveryFastInterval
+		a := &peer{id: ID{1}, auto: true}
+		b := &peer{id: ID{2}, auto: true, current: &session{created: now}, lastHeard: now}
+		e.peers[a.id], e.peers[b.id] = a, b
+		for tick, want := range []int{2, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1} {
+			before := len(r.out)
+			if tick != 0 {
+				<-time.After(fast)
+			}
+			b.lastHeard = time.Now()
+			e.refresh(r, b.lastHeard)
+			if sent := len(r.out) - before; sent != want {
+				t.Fatalf("tick %d sent %d hellos, want %d", tick, sent, want)
+			}
+		}
+		if r.schedules[b.id].last != now {
+			t.Fatal("offline target accelerated another peer")
+		}
+		e.discover(a)
+		if len(r.out) != 6 {
+			t.Fatal("repeated discovery bypassed backoff")
+		}
+		// A new scoped relay can immediately serve the same peer.
+		other := &relay{route: route{addr: netip.MustParseAddrPort("127.0.0.1:1235"), tcp: true},
+			scope: map[ID]bool{a.id: true}, pending: make(map[[16]byte]lookup), out: make(chan []byte, 1)}
+		e.relays[other.route] = other
+		other.out <- []byte{1}
+		e.discover(a)
+		if len(other.pending) != 0 || len(other.schedules) != 0 {
+			t.Fatal("a full send queue spent a retry")
+		}
+		<-other.out
+		e.discover(a)
+		if len(other.pending) != 1 || len(r.out) != 6 {
+			t.Fatal("new relay lost its turn or reset another relay")
+		}
+		e.forgetPeer(a.id)
+		e.refresh(other, other.next)
+		if len(other.schedules)+len(other.pending) != 0 {
+			t.Fatal("removed peer retained discovery state")
+		}
+	})
+}
+
+func TestDiscoveryChallengeConsumedOnce(t *testing.T) {
+	e, r := discoveryEndpoint(t)
+	e.refresh(r, time.Now())
+	if len(r.out) != 1 {
+		t.Fatal("missing initial hello")
+	}
+	h := packet(<-r.out).Hello
+	c := &w.Challenge{Node: h.Node, Nonce: h.Nonce, Generation: make([]byte, 8), Tag: make([]byte, 48)}
+	e.relayPacket(r, &w.Packet{Challenge: c})
+	e.relayPacket(r, &w.Packet{Challenge: c})
+	if len(r.out) != 1 || packet(<-r.out).Bind == nil {
+		t.Fatal("expected one bind per challenge nonce")
+	}
+	e.relayPacket(r, &w.Packet{Peers: &w.Peers{Nonce: h.Nonce, Peer: make([]byte, 48), Circuit: make([]byte, 16)}})
+	if len(r.pending) != 0 || !r.retryRegistration.IsZero() {
+		t.Fatal("bind lost the matching Peers response")
+	}
+	r.pending[[16]byte(h.Nonce)] = lookup{start: time.Now().Add(-e.timers.queryTTL())}
+	e.relayPacket(r, &w.Packet{Challenge: c})
+	if len(r.out) != 0 {
+		t.Fatal("accepted expired challenge between refreshes")
+	}
 }

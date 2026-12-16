@@ -6,6 +6,8 @@
 7 observers ncmesh service::tests::observer_overflow_ends_an_ordered_prefix_without_stopping_service
 7 observers ncmesh stream::tests::peer_events_survive_a_full_raw_message_queue
 
+8 discovery meshgo-tests TestDiscoveryBackoffPerTarget
+8 discovery meshgo-tests TestDiscoveryChallengeConsumedOnce
 8 discovery ncmesh service::tests::discovery_backoff_and_nonce_matching
 8 discovery ncmesh service::tests::pending_capacity_does_not_spend_a_skipped_relays_retry
 8 discovery ncmesh service::tests::idle_registration_retries_only_unanswered_relays_once

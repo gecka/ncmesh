@@ -41,3 +41,19 @@ func (Timers) tcpQueueSize() int                { return 64 }
 func (t Timers) tcpReadTimeout() time.Duration {
 	return min(t.DiscoveryKeepaliveInterval, 42*time.Second) + 3*time.Second
 }
+
+func (Timers) queryTTL() time.Duration { return 5 * time.Second }
+func (Timers) pendingQueries() int     { return 512 }
+
+// At most eight fast intervals between retries, bounded by the ordinary
+// keepalive. Clamp before doubling to handle large custom durations.
+func (t Timers) discoveryDelay(previous time.Duration) time.Duration {
+	fast, limit := t.DiscoveryFastInterval, t.DiscoveryKeepaliveInterval
+	if fast < limit/8 {
+		limit = fast * 8
+	}
+	if previous >= limit-previous {
+		return limit
+	}
+	return min(limit, max(fast, 2*previous))
+}

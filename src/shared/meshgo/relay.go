@@ -17,6 +17,7 @@ type relay struct {
 	scope map[ID]bool
 	route
 	pending           map[[16]byte]lookup
+	schedules         map[ID]querySchedule
 	next              time.Time
 	retryRegistration time.Time
 	observed          netip.AddrPort
@@ -28,26 +29,77 @@ type relay struct {
 type lookup struct {
 	id    ID
 	start time.Time
+	bound bool
 }
 
-func (e *Endpoint) query(r *relay, id ID) {
-	if (r.tcp && r.out == nil) || (!r.scope[ID{}] && !r.scope[id]) || len(r.pending) >= 512 {
-		return
+type querySchedule struct {
+	last  time.Time
+	delay time.Duration
+}
+
+func (r *relay) serves(id ID) bool { return r.scope[ID{}] || r.scope[id] }
+
+func (e *Endpoint) query(r *relay, id ID, now time.Time) bool {
+	if !r.serves(id) || len(r.pending) >= e.timers.pendingQueries() {
+		return false
 	}
 	nonce := [16]byte(random(16))
-	r.pending[nonce] = lookup{id, time.Now()}
-	e.sendHello(r, nonce)
+	if !e.sendHello(r, nonce) {
+		return false
+	}
+	r.pending[nonce] = lookup{id: id, start: now}
+	return true
 }
 
-func (e *Endpoint) sendHello(r *relay, nonce [16]byte) {
-	e.send(r.route, &w.Packet{Hello: &w.Hello{Node: e.local.id[:], Nonce: nonce[:], Padding: make([]byte, 58)}})
+func (e *Endpoint) sendHello(r *relay, nonce [16]byte) bool {
+	return e.transmit(r.route, (&w.Packet{Hello: &w.Hello{Node: e.local.id[:], Nonce: nonce[:], Padding: make([]byte, 58)}}).Marshal())
 }
 
 func (e *Endpoint) discover(p *peer) {
+	now := time.Now()
 	for _, r := range e.relays {
-		e.query(r, p.id)
-		r.retryRegistration = time.Time{}
-		r.next = time.Now().Add(e.timers.DiscoveryFastInterval)
+		if r.serves(p.id) && (!r.tcp || r.out != nil) {
+			r.retryRegistration = time.Time{}
+			e.queryTarget(r, p, now)
+		}
+	}
+}
+
+// A dial checks just its own schedule. Only the periodic refresh walks peers.
+func (e *Endpoint) queryTarget(r *relay, p *peer, now time.Time) {
+	fast, regular := e.timers.DiscoveryFastInterval, e.timers.DiscoveryKeepaliveInterval
+	s := r.schedules[p.id]
+	offline := !p.current.valid() || now.Sub(p.lastHeard) > e.timers.DirectDeadTimeout
+	interval := regular
+	if offline {
+		interval = min(regular, max(fast, s.delay))
+	} else {
+		s.delay = 0
+	}
+	due := s.last.Add(interval)
+	if s.last.IsZero() || !now.Before(due) {
+		if !e.query(r, p.id, now) {
+			// A full queue does not spend the target's retry.
+			r.wakeBy(now.Add(min(fast, regular)))
+			return
+		}
+		s.last = now
+		if offline {
+			s.delay = e.timers.discoveryDelay(s.delay)
+			interval = s.delay
+		}
+		due = now.Add(interval)
+	}
+	if r.schedules == nil {
+		r.schedules = make(map[ID]querySchedule)
+	}
+	r.schedules[p.id] = s
+	r.wakeBy(due)
+}
+
+func (r *relay) wakeBy(due time.Time) {
+	if r.next.IsZero() || due.Before(r.next) {
+		r.next = due
 	}
 }
 
@@ -56,37 +108,38 @@ func (e *Endpoint) refresh(r *relay, now time.Time) {
 		return
 	}
 	if now.Before(r.next) {
-		// Retry one unanswered listener registration without increasing
-		// the steady-state discovery rate on working relays.
 		if !r.retryRegistration.IsZero() && !now.Before(r.retryRegistration) {
 			r.retryRegistration = time.Time{}
-			e.query(r, ID{})
+			e.query(r, ID{}, now)
 		}
 		return
 	}
 	r.retryRegistration = time.Time{}
 	for nonce, q := range r.pending {
-		if now.Sub(q.start) > 5*time.Second {
+		if now.Sub(q.start) >= e.timers.queryTTL() || !r.serves(q.id) || q.id != (ID{}) && e.peers[q.id] == nil {
 			delete(r.pending, nonce)
 		}
 	}
-	interval := e.timers.DiscoveryKeepaliveInterval
-	sent := false
+	for id := range r.schedules {
+		if e.peers[id] == nil || !r.serves(id) {
+			delete(r.schedules, id)
+		}
+	}
+	fast, regular := e.timers.DiscoveryFastInterval, e.timers.DiscoveryKeepaliveInterval
+	r.next = now.Add(regular)
+	active := false
 	for id, p := range e.peers {
-		if !r.scope[ID{}] && !r.scope[id] || !p.auto && p.waiters == 0 && p.current == nil && p.hs == nil {
+		if !r.serves(id) || !p.auto && p.waiters == 0 && p.current == nil && p.hs == nil {
+			delete(r.schedules, id)
 			continue
 		}
-		if !p.current.valid() || now.Sub(p.lastHeard) > e.timers.DirectDeadTimeout {
-			interval = e.timers.DiscoveryFastInterval
-		}
-		e.query(r, id)
-		sent = true
+		active = true
+		e.queryTarget(r, p, now)
 	}
-	if !sent && r.scope[ID{}] {
-		e.query(r, ID{})
-		r.retryRegistration = now.Add(e.timers.DiscoveryFastInterval)
+	if !active && r.scope[ID{}] {
+		e.query(r, ID{}, now)
+		r.retryRegistration = now.Add(fast)
 	}
-	r.next = now.Add(interval)
 }
 
 func hostPort(ip []byte, port uint32) netip.AddrPort {
@@ -102,10 +155,14 @@ func (e *Endpoint) relayPacket(r *relay, pkt *w.Packet) {
 		if len(c.Nonce) != 16 || !bytes.Equal(c.Node, e.local.id[:]) || len(c.Generation) != 8 || len(c.Tag) != 48 {
 			return
 		}
-		q, ok := r.pending[[16]byte(c.Nonce)]
-		if !ok {
+		key := [16]byte(c.Nonce)
+		q, ok := r.pending[key]
+		if !ok || q.bound || time.Since(q.start) >= e.timers.queryTTL() || !r.serves(q.id) {
 			return
 		}
+		// Keep the nonce for Peers, but consume its single Bind allowance.
+		q.bound = true
+		r.pending[key] = q
 		bind := &w.Bind{Node: c.Node, Nonce: c.Nonce, Generation: c.Generation, Tag: c.Tag, Peer: q.id[:]}
 		// Generation is big-endian. Echo the authenticated bytes unchanged.
 		if c.Generation[0]&0x80 != 0 {
@@ -120,7 +177,7 @@ func (e *Endpoint) relayPacket(r *relay, pkt *w.Packet) {
 	}
 	key := [16]byte(m.Nonce)
 	q, ok := r.pending[key]
-	if !ok || !bytes.Equal(q.id[:], m.Peer) || !r.scope[ID{}] && !r.scope[q.id] {
+	if !ok || time.Since(q.start) >= e.timers.queryTTL() || !bytes.Equal(q.id[:], m.Peer) || !r.serves(q.id) {
 		return
 	}
 	delete(r.pending, key)
@@ -201,6 +258,7 @@ func (e *Endpoint) pump(ctx context.Context, r *relay, conn net.Conn) {
 	r.out = out
 	r.health = 0
 	clear(r.pending)
+	clear(r.schedules)
 	r.next = time.Time{}
 	e.refresh(r, time.Now())
 	e.mu.Unlock()
