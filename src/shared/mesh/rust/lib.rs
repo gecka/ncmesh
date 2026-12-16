@@ -175,7 +175,7 @@ pub fn hmac_sha384(key: &[u8], data: &[u8]) -> [u8; sys::MESH_HASH_SIZE] {
     } else {
         data.as_ptr()
     };
-    let klen = u32::try_from(key.len()).expect("hmac key exceeds u32::MAX");
+    let klen = i32::try_from(key.len()).expect("hmac key exceeds INT_MAX") as u32;
     let dlen = u32::try_from(data.len()).expect("hmac data exceeds u32::MAX");
     unsafe {
         sys::mesh_crypto_hmac_sha384(out.as_mut_ptr(), kptr, klen, dptr, dlen);
@@ -1866,7 +1866,23 @@ impl Hub {
         initial_floor: u64,
     ) -> Result<usize, MeshError> {
         let idx = self.links.len();
-        self.links.reserve(1);
+        if idx == self.links.capacity() {
+            // The C hub indexes one contiguous array. Grow it explicitly so
+            // the allocator never releases an unwiped copy of a live link.
+            let mut next = Vec::with_capacity(idx.saturating_mul(2).max(1));
+            next.append(&mut self.links);
+            for slot in &mut self.links.spare_capacity_mut()[..idx] {
+                // append moved every link, but the original allocation is
+                // still owned here. Wipe padding and inactive key slots too.
+                unsafe {
+                    sys::mesh_crypto_wipe(
+                        slot.as_mut_ptr().cast(),
+                        size_of::<sys::mesh_link>() as u32,
+                    );
+                }
+            }
+            self.links = next;
+        }
         unsafe {
             let slot = self.links.as_mut_ptr().add(idx);
             std::ptr::write_bytes(slot, 0, 1);
@@ -2576,6 +2592,21 @@ mod tests {
         assert_eq!(dec6.local, local6);
         assert_eq!(dec6.remote, remote6);
         assert_eq!(dec6.relay_circuit(), None);
+    }
+
+    #[test]
+    fn hub_growth_preserves_peer_indices_and_floors() {
+        let local = SigningSeed::generate().unwrap();
+        let mut hub = Hub::new(local.public_key().unwrap(), 4, 2, 64, 1, 1024, 0).unwrap();
+        for idx in 0..9 {
+            let pk = SigningSeed::generate().unwrap().public_key().unwrap();
+            assert_eq!(hub.add_peer(&local, &pk, idx as u64 + 1).unwrap(), idx);
+            for i in 0..=idx {
+                assert_eq!(hub.link_floor(i).unwrap(), i as u64 + 1);
+            }
+        }
+        hub.remove_peer(2).unwrap();
+        assert_eq!(hub.link_floor(2).unwrap(), 9);
     }
 
     #[test]
