@@ -94,9 +94,12 @@ prove-protobuf: check-protobuf
 			-P $(GREMLIN_DIR)/integration-test/verify/verify_$$side.cmake; \
 	done
 
-.PHONY: test-sim test-handover
+.PHONY: test-sim test-regressions test-handover
 test-sim:
 	./src/sim/run_isolated.sh
+
+test-regressions:
+	./src/sim/run_isolated.sh --regressions-only
 
 test-handover:
 	./src/sim/run_isolated.sh --handover-only

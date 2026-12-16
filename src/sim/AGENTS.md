@@ -7,6 +7,7 @@ Run from the repository root. Start with the affected path. Follow the
 
 | Change | Focused check | Evidence |
 | --- | --- | --- |
+| Behaviors from #7–16 | `make test-regressions` | Reproduce each failure with its named test and at least one related case before changing behavior. Use `SIM_CASES` to select groups and rerun the full suite afterwards. |
 | TCP reconnect, stream or observer | `cargo test --locked -p mesh-test --test reconnect -- --nocapture` | Same stream delivers queued bytes after clean and silent loss. Events agree with status on both peers. |
 | Relay selection or failover | `cargo test --locked -p mesh-relay --test relay_node` | Check direct UDP, relay-only behavior and path replacement. |
 | Go path selection | `go test -count=1 ./src/sim/go` | Traffic switches away from a lossy path. |
@@ -14,9 +15,9 @@ Run from the repository root. Start with the affected path. Follow the
 | Constrained mobile uplink | `SIM_MOBILE_PROFILE=slow make test-handover` | Require kernel shaping. Check dial time and delivery time separately. |
 | NAT, UDP blocking or loss across subnets | `./src/sim/run_sim.sh` | Check all six phases, including delivery after fallback. |
 
-`make check` includes the first three flows. Linux x86-64 CI also runs
-`make test-sim` under Docker, which includes library tests without networking
-and the default handover. Run the slow profile and six-phase lab separately.
+`make check` includes the native reconnect, relay and Go tests. Linux x86-64 CI
+also runs `make test-sim` under Docker, which includes the behavior regressions,
+library tests without networking and the default handover. Run the slow profile and six-phase lab separately.
 For Podman set `CONTAINER_ENGINE=podman`. Report any skipped shaping.
 
 ## Simulator changes

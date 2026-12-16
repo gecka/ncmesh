@@ -7,7 +7,9 @@ not contact public peers.
 
 | What to check | Command |
 | --- | --- |
-| Rust library tests without a network, then TCP handover | `make test-sim` |
+| Isolated regressions, Rust library suites and TCP handover | `make test-sim` |
+| Isolated behavior regressions without the handover | `make test-regressions` |
+| Only observer and receive window behavior | `SIM_CASES=observers,flow-control make test-regressions` |
 | Only the two-LAN handover | `make test-handover` |
 | Slower mobile uplink with mandatory traffic shaping | `SIM_MOBILE_PROFILE=slow make test-handover` |
 | One open stream across a clean disconnect and a silent failure | `cargo test --locked -p mesh-test --test reconnect live_tcp_stream -- --nocapture` |
@@ -35,6 +37,43 @@ Use `./src/sim/run_isolated.sh --help` or `./src/sim/run_sim.sh --help`
 to list options without starting a lab. A successful run exits with status
 zero. Unknown options exit with status 2.
 
+## Behavior regressions
+
+`make test-regressions` runs the [same named Rust and Go tests](scripts/behavior_regressions.py)
+in a single disposable Linux container with only loopback, all capabilities
+dropped and temporary state in memory. Cases use real sockets where needed
+and controlled clocks or state transitions for ordering and capacity checks.
+Each result lists its group, issue, test name and elapsed time. The runner
+continues after failures and exits unsuccessfully for any failure, missing
+or skipped test, or a case exceeding 45 seconds. It suppresses raw test logs.
+
+| `SIM_CASES` group | Issue | Behavior and variation |
+| --- | --- | --- |
+| `observers` | #7 | Fill the message and observer queues separately. Check command progress, close order and a second peer's data delivery. |
+| `discovery` | #8 | Test offline backoff, full pending capacity, unanswered registrations and probe deadlines. |
+| `enrollment` | #9 | Recover after invalid assembly and capacity pressure. Check invite reuse after a rejected attempt and a mixed relay path. |
+| `shutdown` | #10 | Drain through EOF, recover under loss and reordering, and continue a stream across a silent TCP failure. |
+| `flow-control` | #11 | Check SACK retries, busy queues, FIN, stalled windows and reversed equal ACKs in Rust and Go. |
+| `storage` | #12 | Start concurrent writers, preserve an invalid seed and check FFI layouts, hub growth and encoding limits. |
+| `trunks` | #13 | Check authenticated reassembly, split charging and queue capacity, shared counters and bridge expiry. |
+| `rekey` | #14 | Check independent generations, duplicate rejection, sequence exhaustion, large gaps and endpoint replacement. |
+| `federation` | #15 | Check handshake quotas, key expiry, address scope, refresh fairness and maintenance with logging off. |
+| `workers` | #16 | Check accept retries, socket cancellation, idle shutdown, CLI exit under traffic and silent TCP recovery. |
+
+`SIM_CASES` accepts a comma-separated selection of names or numbers such as
+`7,11`. The default is `all`. For native debugging, use the test name after
+the binary name in the output, for example
+
+```sh
+cargo test --locked -p ncmesh --lib stalled_observer_does_not_stop_a_second_peer
+cargo test --locked -p ncmesh --lib equal_ack_window_updates_follow_authenticated_record_order
+(cd src/shared/meshgo && GOWORK=off CGO_ENABLED=0 go test -count=1 -run '^TestEqualACKRecordOrder$' .)
+```
+
+These are bounded behavior checks. Native Windows tests verify directory ACLs.
+The [workspace checks and proofs](../../CONTRIBUTING.md) cover other platforms,
+bindings, sanitizers and symbolic protocol properties separately.
+
 ## TCP handover
 
 `make test-sim` runs `./src/sim/run_isolated.sh`. The script copies freshly
@@ -47,6 +86,7 @@ temporary image it built on exit.
 | Option | Effect |
 | --- | --- |
 | `--handover-only` | Skip the library tests. Equivalent to `make test-handover`. |
+| `--regressions-only` | Run the selected behavior groups and exit before creating LANs. Equivalent to `make test-regressions`. |
 | `CONTAINER_ENGINE` | Select the engine executable. Defaults to `docker`. |
 | `SIM_IMAGE` | Reuse a local runtime image. The script still copies in the current binaries and test helper. |
 | `SIM_MOBILE_PROFILE=mobile` | Default. Apply 90 ms uplink delay with 20 ms jitter and a 512 kbit/s rate limit. If the kernel lacks netem, report the skipped shaping and still check the route change and MTU. |

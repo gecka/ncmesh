@@ -567,6 +567,35 @@ func delayedUDP(t *testing.T, server string) string {
 	return sock.LocalAddr().String()
 }
 
+func TestEqualACKRecordOrder(t *testing.T) {
+	e := &Endpoint{changed: make(chan struct{})}
+	p := &peer{current: &session{}, streams: make(map[uint64]*Conn)}
+	c := e.newConn(p, 1, 1, true)
+	c.open = true
+	receive := func(s *session, number uint64, advertised uint32) {
+		payload := (&w.Stream{Protocol: protocol, StreamId: 1, Flags: ack, Sequence: 1, AckNext: 1, Window: advertised}).Marshal()
+		chunk := &w.Chunk{Channel: w.Channel_CHANNEL_CHUNK, Base: number, Total: uint32(len(payload)), Payload: payload}
+		e.receiveData(p, s, route{}, number, chunk.Marshal())
+	}
+	receive(p.current, 11, 0)
+	receive(p.current, 10, window)
+	if c.peerWindow != 0 {
+		t.Error("old ACK reopened a newer closed window")
+	}
+	receive(p.current, 13, window)
+	receive(p.current, 12, 0)
+	if c.peerWindow != window {
+		t.Error("old ACK closed a newer open window")
+	}
+	old := p.current
+	p.current = &session{}
+	receive(p.current, 0, 3)
+	receive(old, 14, 0)
+	if c.peerWindow != 3 {
+		t.Error("retired session replaced the current window")
+	}
+}
+
 func TestLossScoring(t *testing.T) {
 	var loss probeLoss
 	for i, want := range []uint32{0, 31, 61, 57, 53} {

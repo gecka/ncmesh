@@ -2334,6 +2334,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn equal_ack_window_updates_follow_authenticated_record_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let config =
+            |name| MeshServiceConfig::new(dir.path().join(name), "127.0.0.1:0".parse().unwrap());
+        let (sender, mut sent, sender_job) = MeshService::start(config("sender")).await.unwrap();
+        let peer_id = sender.local_node_id();
+        let mut cfg = config("receiver");
+        cfg.allowed_peer_ids.push(peer_id);
+        let (h, events, job) = MeshService::start(cfg).await.unwrap();
+        let mut m = MuxWorker::new(
+            h.clone(),
+            events,
+            mpsc::channel(10).0,
+            mpsc::channel(1).1,
+            Arc::new(Notify::new()),
+        );
+        tokio::time::timeout(Duration::from_secs(8), async {
+            sender
+                .connect_address(
+                    crate::address::MeshAddress::new(h.local_node_id())
+                        .with_direct_addrs([h.local_addr()]),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                sent.recv().await,
+                Some(MeshEvent::PeerConnected { .. })
+            ));
+            let connected = m.event_rx.recv().await.unwrap();
+            m.on_mesh_event(connected);
+            let (resp, rx) = oneshot::channel();
+            m.on_command(MuxCommand::Connect {
+                peer_id,
+                port: 1,
+                resp,
+            });
+            let key = *m.streams.keys().next().unwrap();
+            let mut segment = WireSegment {
+                flags: FLAG_SYN_ACK | FLAG_ACK,
+                port: 1,
+                stream_id: key.1,
+                seq: 0,
+                ack_next: 1,
+                sack_bits: 0,
+                rwnd_segs: 64,
+                payload: vec![],
+            };
+            sender
+                .send_message(h.local_node_id(), segment.try_encode().unwrap())
+                .await
+                .unwrap();
+            let handshake = m.event_rx.recv().await.unwrap();
+            m.on_mesh_event(handshake);
+            let mut stream = rx.await.unwrap().unwrap();
+            segment.port = 0;
+            // Deliver actual authenticated records to the mux in reverse order.
+            // Older DATA must still arrive even if its window update is stale.
+            for (seq, older, newer) in [(1, 0, 64), (2, 64, 0)] {
+                segment.seq = seq;
+                segment.flags = FLAG_DATA | FLAG_ACK;
+                segment.payload = vec![seq as u8];
+                segment.rwnd_segs = older;
+                sender
+                    .send_message(h.local_node_id(), segment.try_encode().unwrap())
+                    .await
+                    .unwrap();
+                let delayed = m.event_rx.recv().await.unwrap();
+                segment.flags = FLAG_ACK;
+                segment.payload.clear();
+                segment.rwnd_segs = newer;
+                sender
+                    .send_message(h.local_node_id(), segment.try_encode().unwrap())
+                    .await
+                    .unwrap();
+                let latest = m.event_rx.recv().await.unwrap();
+                m.on_mesh_event(latest);
+                m.on_mesh_event(delayed);
+                assert_eq!(stream.read_u8().await.unwrap(), seq as u8);
+                assert_eq!(m.streams[&key].peer_rwnd_segs, newer);
+            }
+        })
+        .await
+        .expect("timed out while checking equal ACKs");
+        sender.shutdown().await;
+        h.shutdown().await;
+        sender_job.await.unwrap();
+        job.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn mux_commits_once_per_accepted_batch_and_keeps_eof_final() {
         let d = tempfile::tempdir().unwrap();
         let (h, events, task) = MeshService::start(MeshServiceConfig::new(

@@ -4,7 +4,9 @@ use std::time::Duration;
 use tokio::process::Command;
 
 fn node() -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mesh-node"));
+    let node = std::env::var_os("NCMESH_TEST_NODE")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_mesh-node").into());
+    let mut cmd = Command::new(node);
     cmd.stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);

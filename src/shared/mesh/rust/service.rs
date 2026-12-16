@@ -4297,6 +4297,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_observer_does_not_stop_a_second_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let config =
+            |name| MeshServiceConfig::new(dir.path().join(name), "127.0.0.1:0".parse().unwrap());
+        let (first, mut first_events, first_job) =
+            MeshService::start(config("first")).await.unwrap();
+        let (second, mut second_events, second_job) =
+            MeshService::start(config("second")).await.unwrap();
+        let mut cfg = config("hub");
+        cfg.allowed_peer_ids = vec![first.local_node_id(), second.local_node_id()];
+        let (hub, mut events, mut service) = MeshService::prepare(cfg).await.unwrap();
+        let (tx, mut observer) = mpsc::channel(1);
+        service.peer_tx = Some(tx);
+        let job = tokio::spawn(service.run_loop());
+        let address = MeshAddress::new(hub.local_node_id()).with_direct_addrs([hub.local_addr()]);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            for (peer, source) in [(&first, &mut first_events), (&second, &mut second_events)] {
+                peer.connect_address(address.clone()).await.unwrap();
+                assert!(matches!(source.recv().await, Some(MeshEvent::PeerConnected { .. })));
+                assert!(matches!(events.recv().await, Some(MeshEvent::PeerConnected { peer_id, .. }) if peer_id == peer.local_node_id()));
+            }
+            assert_eq!(observer.capacity(), 0);
+            for (peer, value) in [(&second, 2), (&first, 1)] {
+                peer.send_message(hub.local_node_id(), vec![value]).await.unwrap();
+                assert!(matches!(events.recv().await, Some(MeshEvent::MessageReceived { peer_id, payload, .. }) if peer_id == peer.local_node_id() && payload == [value]));
+            }
+            for peer in [&first, &second] {
+                assert!(matches!(observer.recv().await, Some(PeerEvent::Active(status)) if status.peer_id == peer.local_node_id()));
+            }
+        }).await.expect("both peers must deliver while the observer is stalled");
+        for (peer, task) in [(first, first_job), (second, second_job), (hub, job)] {
+            peer.shutdown().await;
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn stalled_events_preserve_lifecycle_and_command_progress() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
