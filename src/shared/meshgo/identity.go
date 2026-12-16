@@ -99,7 +99,10 @@ func openStore(dir, seedDir string) (*store, credentials, error) {
 	if dir == "" {
 		return nil, zero, errors.New("state directory required")
 	}
-	if err := os.MkdirAll(filepath.Join(dir, "peers"), 0700); err != nil {
+	if err := ensurePrivateDir(dir); err != nil {
+		return nil, zero, err
+	}
+	if err := ensurePrivateDir(filepath.Join(dir, "peers")); err != nil {
 		return nil, zero, err
 	}
 	f, err := openRegular(filepath.Join(dir, ".store.lock"), os.O_CREATE|os.O_RDWR)
@@ -114,7 +117,7 @@ func openStore(dir, seedDir string) (*store, credentials, error) {
 	if seedDir == "" {
 		seedDir = dir
 	}
-	if err := os.MkdirAll(seedDir, 0700); err != nil {
+	if err := ensurePrivateDir(seedDir); err != nil {
 		f.Close()
 		return nil, zero, err
 	}
@@ -184,7 +187,7 @@ func publishSeed(path string) error {
 		return err
 	}
 	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, ".mesh-seed-*.tmp")
+	f, err := createPrivateTemp(dir)
 	if err != nil {
 		return err
 	}
@@ -241,7 +244,7 @@ func (s *store) advance(id ID, received uint64) (uint64, error) {
 
 func writeState(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, ".mesh-*")
+	f, err := createPrivateTemp(dir)
 	if err != nil {
 		return err
 	}

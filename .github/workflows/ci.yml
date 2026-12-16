@@ -99,12 +99,45 @@ jobs:
       - name: Validate the simulator configuration
         if: matrix.runner == 'ubuntu-24.04'
         run: |
-          for script in src/sim/run_sim.sh src/sim/scripts/*.sh; do
+          for script in src/sim/run_*.sh src/sim/scripts/*.sh; do
             bash -n "$script"
           done
-          python3 -m py_compile src/sim/scripts/wan_impair.py
+          python3 -m py_compile src/sim/scripts/*.py
           docker compose -f src/sim/compose.yaml config --quiet
 
       - name: Run isolated Docker regressions and TCP handover
         if: matrix.runner == 'ubuntu-24.04'
         run: make test-sim
+
+  windows-store:
+    name: Windows x86-64 store permissions
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: src/shared/meshgo/go.sum
+
+      - name: Install Rust
+        run: rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+
+      - name: Build the Rust peer and test seed publication
+        run: |
+          cargo build --locked -p mesh-node
+          cargo test --locked -p ncmesh --lib store::tests::
+
+      - name: Verify native Rust and Go store permissions on creation and reopen
+        working-directory: src/shared/meshgo
+        env:
+          GOWORK: "off"
+          CGO_ENABLED: "0"
+        run: |
+          $env:NCMESH_NODE = (Resolve-Path ../../../target/debug/mesh-node.exe).Path
+          go test -v -count=1 -run 'TestWindowsStorePermissions|TestConcurrentSeedPublication' .

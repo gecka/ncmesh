@@ -1226,6 +1226,7 @@ dependencies = [
  "log",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.1",
 ]
 
 [[package]]

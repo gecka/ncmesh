@@ -1,7 +1,10 @@
 package ncmesh
 
 import (
+	"encoding/hex"
 	"os"
+	"path/filepath"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -18,11 +21,19 @@ func openNoFollow(path string, flags int) (*os.File, error) {
 		return nil, err
 	}
 	access, creation := uint32(windows.GENERIC_READ), uint32(windows.OPEN_EXISTING)
+	var attrs *windows.SecurityAttributes
 	if flags&os.O_CREATE != 0 {
+		attrs, err = privateAttributes(false)
+		if err != nil {
+			return nil, err
+		}
 		access |= windows.GENERIC_WRITE
 		creation = windows.OPEN_ALWAYS
+		if flags&os.O_EXCL != 0 {
+			creation = windows.CREATE_NEW
+		}
 	}
-	h, err := windows.CreateFile(p, access, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, creation, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	h, err := windows.CreateFile(p, access, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, attrs, creation, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -47,4 +58,52 @@ func publishNoReplace(from, to string) error {
 		return err
 	}
 	return windows.MoveFile(oldPath, newPath)
+}
+
+// Set a protected DACL before writing data, including in an external
+// seed directory. Existing files and directories keep their permissions.
+func privateAttributes(directory bool) (*windows.SecurityAttributes, error) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return nil, err
+	}
+	flags := ""
+	if directory {
+		flags = "OICI"
+	}
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;" + flags + ";FA;;;" + user.User.Sid.String() + ")(A;" + flags + ";FA;;;SY)")
+	if err != nil {
+		return nil, err
+	}
+	return &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}, nil
+}
+
+func ensurePrivateDir(dir string) error {
+	if err := os.MkdirAll(filepath.Dir(filepath.Clean(dir)), 0700); err != nil {
+		return err
+	}
+	p, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return err
+	}
+	attrs, err := privateAttributes(true)
+	if err != nil {
+		return err
+	}
+	if err = windows.CreateDirectory(p, attrs); err != nil && !os.IsExist(err) {
+		return err
+	}
+	flags, err := windows.GetFileAttributes(p)
+	if err != nil {
+		return err
+	}
+	if flags&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != windows.FILE_ATTRIBUTE_DIRECTORY {
+		return os.ErrInvalid
+	}
+	return nil
+}
+
+func createPrivateTemp(dir string) (*os.File, error) {
+	name := filepath.Join(dir, ".mesh-"+hex.EncodeToString(random(16))+".tmp")
+	return openNoFollow(name, os.O_CREATE|os.O_EXCL|os.O_RDWR)
 }

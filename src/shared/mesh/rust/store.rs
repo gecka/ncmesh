@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
+#[cfg(windows)]
+mod windows;
+
 use crate::{NodeId, PublicKey, SigningSeed, canonicalize_socket_addr, random_bytes, sys};
 
 /// Root seed filename shared with NormFS / Station (`<data_dir>/.crypto_seed`).
@@ -508,17 +511,20 @@ fn read_saved_peers_from_dir(peers_dir: &Path) -> io::Result<Vec<SavedPeer>> {
 }
 
 fn open_and_try_lock(lock_path: &Path) -> io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
     #[cfg(windows)]
-    open_reparse_point(&mut opts);
-    let f = opts.open(lock_path)?;
+    let f = windows::create_file(lock_path, true)?;
+    #[cfg(not(windows))]
+    let f = {
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        opts.open(lock_path)?
+    };
     #[cfg(windows)]
     reject_reparse_point(&f.metadata()?)?;
     if !f.metadata()?.is_file() {
@@ -561,13 +567,16 @@ fn open_and_try_lock(lock_path: &Path) -> io::Result<File> {
 #[cfg(windows)]
 fn open_reparse_point(opts: &mut OpenOptions) {
     use std::os::windows::fs::OpenOptionsExt;
-    opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
 }
 
 #[cfg(windows)]
 fn reject_reparse_point(meta: &fs::Metadata) -> io::Result<()> {
     use std::os::windows::fs::MetadataExt;
-    if meta.file_attributes() & 0x400 != 0 {
+    if meta.file_attributes()
+        & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+        != 0
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "unexpected reparse point",
@@ -665,17 +674,7 @@ fn publish_seed(tmp: &Path, path: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn MoveFileW(from: *const u16, to: *const u16) -> i32;
-        }
-        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-        let (from, to) = (wide(tmp), wide(path));
-        if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        windows::publish(tmp, path)
     }
     #[cfg(not(windows))]
     {
@@ -751,12 +750,10 @@ fn ensure_owned_private_dir(path: &Path) -> io::Result<()> {
             .open(path)?;
         dir.set_permissions(fs::Permissions::from_mode(0o700))?;
     }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(path)?;
-        #[cfg(windows)]
-        reject_reparse_point(&fs::symlink_metadata(path)?)?;
-    }
+    #[cfg(windows)]
+    windows::create_dir(path)?;
+    #[cfg(not(any(unix, windows)))]
+    fs::create_dir_all(path)?;
     Ok(())
 }
 
@@ -764,6 +761,8 @@ fn ensure_owned_private_dir(path: &Path) -> io::Result<()> {
 /// already-existing directory (preserving Station service group permissions such as `0750`).
 fn ensure_external_dir_exists(path: &Path) -> io::Result<()> {
     if path.is_dir() {
+        #[cfg(windows)]
+        reject_reparse_point(&fs::symlink_metadata(path)?)?;
         return Ok(());
     }
     #[cfg(unix)]
@@ -773,10 +772,10 @@ fn ensure_external_dir_exists(path: &Path) -> io::Result<()> {
         builder.recursive(true).mode(0o700);
         builder.create(path)?;
     }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(path)?;
-    }
+    #[cfg(windows)]
+    windows::create_dir(path)?;
+    #[cfg(not(any(unix, windows)))]
+    fs::create_dir_all(path)?;
     Ok(())
 }
 
@@ -816,7 +815,7 @@ fn atomic_write(path: &Path, data: &[u8], secret_perms: bool) -> io::Result<()> 
 fn write_staged(
     path: &Path,
     data: &[u8],
-    secret_perms: bool,
+    _secret_perms: bool,
     publish: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let parent = path
@@ -828,14 +827,20 @@ fn write_staged(
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
     let tmp_path = parent.join(format!(".{file_name}.{hex_suffix:016x}.tmp"));
 
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(if secret_perms { 0o600 } else { 0o644 });
-    }
-    let mut f = opts.open(&tmp_path).map_err(|err| {
+    #[cfg(windows)]
+    let staged = windows::create_file(&tmp_path, false);
+    #[cfg(not(windows))]
+    let staged = {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(if _secret_perms { 0o600 } else { 0o644 });
+        }
+        opts.open(&tmp_path)
+    };
+    let mut f = staged.map_err(|err| {
         if err.kind() == io::ErrorKind::AlreadyExists {
             io::Error::other("temporary state filename collision")
         } else {

@@ -21,3 +21,6 @@ func syncDir(path string) error {
 func openNoFollow(path string, flags int) (*os.File, error) {
 	return os.OpenFile(path, flags|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
 }
+
+func ensurePrivateDir(dir string) error              { return os.MkdirAll(dir, 0700) }
+func createPrivateTemp(dir string) (*os.File, error) { return os.CreateTemp(dir, ".mesh-*.tmp") }
