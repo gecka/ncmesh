@@ -8,7 +8,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use log::{info, warn};
-use ncmesh::service::{MeshEvent, MeshService, MeshServiceConfig, PeerConfig};
+use ncmesh::service::{
+    MeshEvent, MeshService, MeshServiceConfig, PeerConfig, PeerEvent, TransportKind,
+};
 use ncmesh::store::DurableStore;
 use ncmesh::stream::{MeshStreamMux, PORT_NORMFS, PORT_WEB, proxy_tcp_listener};
 use ncmesh::{MeshAddress, NodeId, PublicKey};
@@ -146,6 +148,10 @@ enum Commands {
         /// Use relayed transport and suppress local direct endpoint hints.
         #[arg(long)]
         relay_only: bool,
+
+        /// Emit path updates without identifiers for transport diagnostics.
+        #[arg(long)]
+        observe_paths: bool,
 
         /// Optional UTF-8 payload (`1..=8192` B) to send periodically to connected peers.
         #[arg(long)]
@@ -389,6 +395,7 @@ async fn main() -> Result<()> {
             discovery_keepalive_ms,
             no_direct_upgrade,
             relay_only,
+            observe_paths,
             send_message,
             send_interval_ms,
             exit_after_messages,
@@ -478,9 +485,15 @@ async fn main() -> Result<()> {
             let mut recv_counts: HashMap<NodeId, usize> =
                 expected_peers.iter().map(|&id| (id, 0usize)).collect();
 
-            let (handle, mut events, join) = MeshService::start(cfg)
-                .await
-                .context("failed to start mesh-node service")?;
+            let (handle, mut events, mut paths, join) = if observe_paths {
+                let (handle, events, paths, join) = MeshService::start_observed(cfg).await?;
+                (handle, events, Some(paths), join)
+            } else {
+                let (handle, events, join) = MeshService::start(cfg)
+                    .await
+                    .context("failed to start mesh-node service")?;
+                (handle, events, None, join)
+            };
             let public_addr = handle
                 .shareable_address(has_explicit_relays)
                 .await
@@ -540,6 +553,22 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
+                    path = async { paths.as_mut().unwrap().recv().await }, if paths.is_some() => {
+                        match path {
+                            Some(PeerEvent::Active(status)) => {
+                                let kind = match status.transport {
+                                    Some(TransportKind::RelayedTcp { .. }) => "tcp-relay",
+                                    Some(TransportKind::Relayed { .. }) => "udp-relay",
+                                    Some(TransportKind::Direct(_)) => "direct",
+                                    None => "unknown",
+                                };
+                                let hops = status.relay_trace.map_or(0, |trace| trace.hops().count());
+                                println!("PATH active {kind} hops={hops}");
+                            }
+                            Some(PeerEvent::Closed { .. }) => println!("PATH closed"),
+                            None => paths = None,
+                        }
+                    }
                     maybe_ev = events.recv() => {
                         let Some(ev) = maybe_ev else { break; };
                         match ev {
@@ -585,6 +614,7 @@ async fn main() -> Result<()> {
             }
 
             drop(events);
+            drop(paths);
             handle.shutdown().await;
             let _ = join.await;
             Ok(())

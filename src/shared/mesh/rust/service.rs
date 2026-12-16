@@ -3,6 +3,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use crate::dns::{Dns, Endpoints, Hosts};
@@ -15,17 +16,17 @@ use crate::address::{DEFAULT_RELAY_HOSTS, DEFAULT_TCP_RELAY_HOSTS, InviteSecret,
 use crate::chunk::{
     DEFAULT_REASSEMBLY_SLOTS, MAX_MESSAGE_SIZE, MessageReassembler, record_wire_meta,
 };
+use crate::settings::{self, TcpRelay};
 use crate::store::DurableStore;
 use crate::{
     CircuitId, DEFAULT_VERIFY_HORIZON, ENROLL_HELLO_SIZE, ENROLL_PART_SIZE, ENROLL_PUSH_SIZE,
     ENROLL_REPLY_SIZE, EncodedPath, EnrollCookieBox, EnrollDatagramKind, Hub, LinkEvent,
     MIN_VERIFY_HORIZON, MeshError, MonotonicClock, NodeId, PublicKey, RECORD_MAX_PLAINTEXT,
-    RELAY_BIND_REPORT_SIZE, RELAY_HELLO_SIZE, RELAY_TCP_IDLE_TIMEOUT, RelayDatagramKind,
-    SigningSeed, UDP_CAP, canonicalize_socket_addr, enroll_invite_check, enroll_key_check,
-    enroll_probe_encode, enroll_push_encode, enroll_reply_decode, enroll_reply_encode,
-    random_bytes, read_relay_tcp_frame, relay_bind_request_reports, relay_forward_unwrap,
-    relay_forward_wrap, relay_hello_encode, relay_peers_decode, relay_peers_nonce, sys,
-    write_relay_tcp_frame,
+    RELAY_BIND_REPORT_SIZE, RELAY_HELLO_SIZE, RelayDatagramKind, SigningSeed, UDP_CAP,
+    canonicalize_socket_addr, enroll_invite_check, enroll_key_check, enroll_probe_encode,
+    enroll_push_encode, enroll_reply_decode, enroll_reply_encode, random_bytes,
+    read_relay_tcp_frame, relay_bind_request_reports, relay_forward_unwrap, relay_forward_wrap,
+    relay_hello_encode, relay_peers_decode, relay_peers_nonce, sys, write_relay_tcp_frame,
 };
 
 const MAX_DISCOVERED_CANDIDATES: usize = 16;
@@ -54,11 +55,6 @@ const CHANNEL_PATH_PONG: u8 = crate::protobuf::CHANNEL_PATH_PONG as u8;
 const PATH_SAMPLE_TIMEOUT_MS: u64 = 2_000;
 const PATH_SAMPLE_INTERVAL_MS: u64 = 3_000;
 const PATH_CONFIRM_INTERVAL_MS: u64 = 250;
-
-const TCP_RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-const TCP_RELAY_RECONNECT_DELAY: Duration = Duration::from_millis(200);
-const TCP_RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-const TCP_RELAY_TX_QUEUE: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportKind {
@@ -96,7 +92,8 @@ pub struct PeerStatus {
 /// neither application messages nor periodic RTT and loss measurements.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerEvent {
-    /// An authenticated connection, migration or changed relay report.
+    /// An authenticated connection, migration, changed relay report or
+    /// confirmed TCP reconnection. The selected relay can be unchanged.
     Active(PeerStatus),
     /// Only a received, authenticated CLOSE supplies a peer code.
     Closed {
@@ -705,6 +702,7 @@ struct PeerRuntime {
     attempt_counter: usize,
     direct_attempt: usize,
     trace: Option<(EncodedPath, crate::RelayTrace)>,
+    confirmed_tcp_generation: u64,
     last_trace_check_ms: u64,
     measurements: PathMeasurements,
     last_inbound_ms: u64,
@@ -860,7 +858,51 @@ struct InboundTcpRelayFrame {
     buf: [u8; UDP_CAP],
 }
 
+#[derive(Default)]
+struct TcpHealth(AtomicU8);
+
+#[derive(Debug, PartialEq, Eq)]
+enum HealthAction {
+    Wait,
+    Probe,
+    Reconnect,
+}
+
+impl TcpHealth {
+    // Both halves run in the same task. A forward arms one check, even
+    // for a one-way stream. A discovery response disarms it. Further local
+    // writes cannot keep pushing the deadline back on a disconnected link.
+    fn received(&self, frame: &[u8]) {
+        self.0.store(
+            u8::from(RelayDatagramKind::classify(frame) == Some(RelayDatagramKind::Forward)),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn sending(&self, frame: &[u8]) {
+        if self.0.load(Ordering::Relaxed) == 0
+            && RelayDatagramKind::classify(frame) == Some(RelayDatagramKind::Forward)
+        {
+            self.0.store(1, Ordering::Relaxed);
+        }
+    }
+
+    fn tick(&self) -> HealthAction {
+        let age = self.0.load(Ordering::Relaxed);
+        if age == 0 {
+            return HealthAction::Wait;
+        }
+        self.0.store(age.saturating_add(1), Ordering::Relaxed);
+        match age {
+            1 => HealthAction::Wait,
+            age if age <= 1 + TcpRelay::health_probes() => HealthAction::Probe,
+            _ => HealthAction::Reconnect,
+        }
+    }
+}
+
 struct TcpRelayConnector {
+    generation: u64,
     tx: mpsc::Sender<Box<[u8]>>,
     task: tokio::task::JoinHandle<()>,
     is_global: bool,
@@ -877,6 +919,7 @@ fn spawn_tcp_relay_connector(
     mut out_rx: mpsc::Receiver<Box<[u8]>>,
     in_tx: mpsc::Sender<InboundTcpRelayFrame>,
     keepalive: Duration,
+    local_id: NodeId,
 ) -> tokio::task::JoinHandle<()> {
     use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
 
@@ -884,9 +927,7 @@ fn spawn_tcp_relay_connector(
     // Discovery requests expect a reply even for an idle peer. A silently
     // disconnected socket can keep accepting writes for minutes. Allow a
     // keepalive interval and a response grace period before redialing.
-    let read_timeout = keepalive
-        .saturating_add(Duration::from_secs(3))
-        .min(RELAY_TCP_IDLE_TIMEOUT);
+    let read_timeout = TcpRelay::read_timeout(keepalive);
     tokio::spawn(async move {
         let mut reconnecting = false;
         loop {
@@ -894,12 +935,12 @@ fn spawn_tcp_relay_connector(
                 return;
             }
             let connect_res =
-                tokio::time::timeout(TCP_RELAY_CONNECT_TIMEOUT, TcpStream::connect(relay_addr))
+                tokio::time::timeout(TcpRelay::connect_timeout(), TcpStream::connect(relay_addr))
                     .await;
             let stream = match connect_res {
                 Ok(Ok(s)) => s,
                 _ => {
-                    tokio::time::sleep(TCP_RELAY_RECONNECT_DELAY).await;
+                    tokio::time::sleep(TcpRelay::reconnect_delay()).await;
                     if out_rx.is_closed() {
                         return;
                     }
@@ -927,15 +968,17 @@ fn spawn_tcp_relay_connector(
             reconnecting = true;
             let _ = stream.set_nodelay(true);
             let (raw_reader, raw_writer) = stream.into_split();
+            let health = TcpHealth::default();
             // Own each half inside the corresponding future. A completed
             // read or write loop drops the other half before reconnecting.
             let read = async {
-                let mut reader = BufReader::with_capacity(32 * 1024, raw_reader);
+                let mut reader = BufReader::with_capacity(TcpRelay::buffer_size(), raw_reader);
                 let mut buf = [0; UDP_CAP];
                 while let Ok(Ok(Some(len))) =
                     tokio::time::timeout(read_timeout, read_relay_tcp_frame(&mut reader, &mut buf))
                         .await
                 {
+                    health.received(&buf[..len]);
                     if in_tx
                         .send(InboundTcpRelayFrame {
                             relay_addr: relay_canon,
@@ -951,31 +994,57 @@ fn spawn_tcp_relay_connector(
                 false
             };
             let write = async {
-                let mut writer = BufWriter::with_capacity(32 * 1024, raw_writer);
-                while let Some(first) = out_rx.recv().await {
+                let mut writer = BufWriter::with_capacity(TcpRelay::buffer_size(), raw_writer);
+                let mut timer = tokio::time::interval(TcpRelay::health_interval());
+                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    let first = tokio::select! {
+                        _ = timer.tick() => {
+                            // A full inbound channel is local backpressure.
+                            if in_tx.capacity() == 0 { continue; }
+                            match health.tick() {
+                                HealthAction::Wait => continue,
+                                HealthAction::Reconnect => return false,
+                                HealthAction::Probe => {
+                                    // A HELLO elicits a challenge with no target lookup,
+                                    // Bind, or change to normal discovery schedules.
+                                    let mut nonce = [0;16];
+                                    if random_bytes(&mut nonce).is_err() {continue;}
+                                    let mut hello = [0;RELAY_HELLO_SIZE];
+                                    relay_hello_encode(&local_id,&nonce,&mut hello);
+                                    Box::<[u8]>::from(hello)
+                                }
+                            }
+                        }
+                        packet = out_rx.recv() => match packet {
+                            Some(packet) => packet,
+                            None => return true,
+                        }
+                    };
                     let batch = async {
+                        health.sending(&first);
                         write_relay_tcp_frame(&mut writer, &first).await?;
-                        for _ in 0..31 {
+                        for _ in 1..TcpRelay::write_batch() {
                             let Ok(more) = out_rx.try_recv() else {
                                 break;
                             };
+                            health.sending(&more);
                             write_relay_tcp_frame(&mut writer, &more).await?;
                         }
                         writer.flush().await
                     };
                     if !matches!(
-                        tokio::time::timeout(TCP_RELAY_WRITE_TIMEOUT, batch).await,
+                        tokio::time::timeout(TcpRelay::write_timeout(), batch).await,
                         Ok(Ok(()))
                     ) {
                         return false;
                     }
                 }
-                true
             };
             if tokio::select! { done = read => done, done = write => done } {
                 return;
             }
-            tokio::time::sleep(TCP_RELAY_RECONNECT_DELAY).await;
+            tokio::time::sleep(TcpRelay::reconnect_delay()).await;
         }
     })
 }
@@ -1357,14 +1426,16 @@ impl MeshService {
         for &tcp_relay_raw in &known_tcp_relays {
             let tcp_canon = canonicalize_socket_addr(tcp_relay_raw);
             if let std::collections::hash_map::Entry::Vacant(v) = tcp_connectors.entry(tcp_canon) {
-                let (out_tx, out_rx) = mpsc::channel::<Box<[u8]>>(TCP_RELAY_TX_QUEUE);
+                let (out_tx, out_rx) = mpsc::channel::<Box<[u8]>>(TcpRelay::queue_capacity());
                 let task = spawn_tcp_relay_connector(
                     tcp_canon,
                     out_rx,
                     tcp_in_tx.clone(),
                     config.discovery_keepalive_interval,
+                    local_id,
                 );
                 v.insert(TcpRelayConnector {
+                    generation: 0,
                     tx: out_tx,
                     task,
                     is_global: true,
@@ -1431,6 +1502,7 @@ impl MeshService {
                 attempt_counter: 0,
                 direct_attempt: 0,
                 trace: None,
+                confirmed_tcp_generation: 0,
                 last_trace_check_ms: 0,
                 measurements: PathMeasurements::default(),
                 last_inbound_ms: now_init,
@@ -1508,6 +1580,7 @@ impl MeshService {
                     attempt_counter: 0,
                     direct_attempt: 0,
                     trace: None,
+                    confirmed_tcp_generation: 0,
                     last_trace_check_ms: 0,
                     measurements: PathMeasurements::default(),
                     last_inbound_ms: now_init,
@@ -1606,14 +1679,16 @@ impl MeshService {
                 o.get_mut().is_global = true;
             }
             std::collections::hash_map::Entry::Vacant(v) => {
-                let (out_tx, out_rx) = mpsc::channel::<Box<[u8]>>(TCP_RELAY_TX_QUEUE);
+                let (out_tx, out_rx) = mpsc::channel::<Box<[u8]>>(TcpRelay::queue_capacity());
                 let task = spawn_tcp_relay_connector(
                     canon,
                     out_rx,
                     self.tcp_in_tx.clone(),
                     self.config.discovery_keepalive_interval,
+                    self.hub.local_node_id(),
                 );
                 v.insert(TcpRelayConnector {
+                    generation: 0,
                     tx: out_tx,
                     task,
                     is_global: true,
@@ -1735,16 +1810,18 @@ impl MeshService {
         if dyn_count >= MAX_DYNAMIC_TCP_CONNECTORS {
             return false;
         }
-        let (out_tx, out_rx) = mpsc::channel::<Box<[u8]>>(TCP_RELAY_TX_QUEUE);
+        let (out_tx, out_rx) = mpsc::channel::<Box<[u8]>>(TcpRelay::queue_capacity());
         let task = spawn_tcp_relay_connector(
             canon,
             out_rx,
             self.tcp_in_tx.clone(),
             self.config.discovery_keepalive_interval,
+            self.hub.local_node_id(),
         );
         self.tcp_connectors.insert(
             canon,
             TcpRelayConnector {
+                generation: 0,
                 tx: out_tx,
                 task,
                 is_global: false,
@@ -2486,6 +2563,7 @@ impl MeshService {
             attempt_counter: 0,
             direct_attempt: 0,
             trace: None,
+            confirmed_tcp_generation: 0,
             last_trace_check_ms: 0,
             measurements: PathMeasurements::default(),
             last_inbound_ms: now,
@@ -3316,10 +3394,11 @@ impl MeshService {
     async fn handle_relay_packet(
         &mut self,
         from: SocketAddr,
-        is_tcp: bool,
+        tcp_generation: Option<u64>,
         raw: &[u8],
         kind: RelayDatagramKind,
     ) {
+        let is_tcp = tcp_generation.is_some();
         let relay_ep = RelayEndpointKey {
             addr: canonicalize_socket_addr(from),
             is_tcp,
@@ -3444,8 +3523,13 @@ impl MeshService {
                     if let Some(ekind) = EnrollDatagramKind::classify(inner) {
                         self.handle_enroll_packet(inner, &in_path, ekind, now).await;
                     } else {
-                        self.handle_session_packet(inner, &in_path, Some(raw), now)
-                            .await;
+                        self.handle_session_packet(
+                            inner,
+                            &in_path,
+                            Some((raw, tcp_generation.unwrap_or_default())),
+                            now,
+                        )
+                        .await;
                     }
                 }
             }
@@ -3507,7 +3591,7 @@ impl MeshService {
         &mut self,
         datagram: &[u8],
         in_path: &EncodedPath,
-        forward: Option<&[u8]>,
+        forward: Option<(&[u8], u64)>,
         now: u64,
     ) {
         let record_meta = record_wire_meta(datagram).ok();
@@ -3553,17 +3637,29 @@ impl MeshService {
                 self.peers[idx].last_trace_check_ms = now;
             }
             if (changed || outcome.on_current_session)
-                && let Some(raw) = forward
-                && crate::RelayTrace::eligible(datagram)
-                && self.hub.route(idx).ok().flatten().as_ref() == Some(in_path)
+                && let Some((raw, generation)) = forward
             {
-                self.peers[idx].last_trace_check_ms = now;
-                let next = crate::RelayTrace::from_forward(raw).map(|trace| (*in_path, trace));
-                if next != self.peers[idx].trace {
-                    self.peers[idx].trace = next;
-                    // A READY_ACK or a check may complete a previously
-                    // unknown report without a new connection or migration.
-                    if !changed {
+                // A redial to the same relay can keep the same circuit.
+                // Only authenticated traffic on the selected path confirms
+                // the new socket. A challenge or standby probe cannot.
+                let confirm = generation != self.peers[idx].confirmed_tcp_generation
+                    && matches!(outcome.event, LinkEvent::Data(_));
+                let report = crate::RelayTrace::eligible(datagram);
+                if (changed || confirm || report)
+                    && self.hub.route(idx).ok().flatten().as_ref() == Some(in_path)
+                {
+                    if changed || confirm {
+                        self.peers[idx].confirmed_tcp_generation = generation;
+                    }
+                    let mut updated = confirm;
+                    if report {
+                        self.peers[idx].last_trace_check_ms = now;
+                        let next =
+                            crate::RelayTrace::from_forward(raw).map(|trace| (*in_path, trace));
+                        updated |= next != self.peers[idx].trace;
+                        self.peers[idx].trace = next;
+                    }
+                    if !changed && updated {
                         self.observe_path(idx);
                     }
                 }
@@ -4070,14 +4166,14 @@ impl MeshService {
                 res = sock.recv_from(&mut rx_buf), if reading && udp_retry.is_none() => {
                     if let Err(err) = &res {
                         warn!("UDP receive failed: {err}");
-                        udp_retry = Some(tokio::time::Instant::now() + Duration::from_millis(100));
+                        udp_retry = Some(tokio::time::Instant::now() + settings::udp_retry_delay());
                     }
                     if let Ok((len, from)) = res
                         && len <= UDP_CAP
                     {
                         let pkt = &rx_buf[..len];
                         if let Some(kind) = RelayDatagramKind::classify(pkt) {
-                            self.handle_relay_packet(from, false, pkt, kind).await;
+                            self.handle_relay_packet(from, None, pkt, kind).await;
                         } else if !self.config.relay_only
                             && let Ok(in_path) = self.encode_path(from, &[])
                         {
@@ -4092,9 +4188,10 @@ impl MeshService {
                 }
                 maybe_tcp = self.tcp_in_rx.recv(), if reading => {
                     if let Some(frame) = maybe_tcp
-                        && self.tcp_connectors.contains_key(&frame.relay_addr)
+                        && let Some(connector) = self.tcp_connectors.get_mut(&frame.relay_addr)
                     {
                         if frame.len == 0 {
+                            connector.generation = connector.generation.wrapping_add(1);
                             let ep = RelayEndpointKey { addr: frame.relay_addr, is_tcp: true };
                             self.pending_queries.retain(|(relay, _), _| *relay != ep);
                             self.discovery_retries.retain(|(relay, _), _| *relay != ep);
@@ -4104,7 +4201,8 @@ impl MeshService {
                         }
                         let pkt = &frame.buf[..frame.len];
                         if let Some(kind) = RelayDatagramKind::classify(pkt) {
-                            self.handle_relay_packet(frame.relay_addr, true, pkt, kind).await;
+                            let generation = connector.generation;
+                            self.handle_relay_packet(frame.relay_addr, Some(generation), pkt, kind).await;
                         }
                     }
                 }
@@ -4130,6 +4228,41 @@ impl MeshService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_unanswered_active_tcp_relays_need_probes() {
+        let health = TcpHealth::default();
+        let mut hello = [0; RELAY_HELLO_SIZE];
+        relay_hello_encode(&NodeId([1; 48]), &[2; 16], &mut hello);
+        let mut buf = [0; UDP_CAP];
+        let mut probe = [0; ENROLL_HELLO_SIZE];
+        enroll_probe_encode(&[4; 16], &NodeId([1; 48]), &NodeId([2; 48]), &mut probe);
+        let len = relay_forward_wrap(&CircuitId([3; 16]), &probe, &mut buf).unwrap();
+        let forward = &buf[..len];
+
+        for _ in 0..10 {
+            health.sending(&hello);
+            assert_eq!(health.tick(), HealthAction::Wait);
+        }
+        for _ in 0..10 {
+            health.received(forward);
+            assert_eq!(health.tick(), HealthAction::Wait);
+        }
+        assert_eq!(health.tick(), HealthAction::Probe);
+        health.received(&hello);
+        for _ in 0..10 {
+            assert_eq!(health.tick(), HealthAction::Wait);
+        }
+        for action in [
+            HealthAction::Wait,
+            HealthAction::Probe,
+            HealthAction::Probe,
+            HealthAction::Reconnect,
+        ] {
+            health.sending(forward);
+            assert_eq!(health.tick(), action);
+        }
+    }
 
     #[tokio::test]
     async fn stalled_observer_orders_closes_without_blocking_commands() {
@@ -4221,7 +4354,7 @@ mod tests {
         let mut out = [0; UDP_CAP];
         let n = crate::relay_peers_encode(&msg, &mut out).unwrap();
         service
-            .handle_relay_packet(addr, false, &out[..n], RelayDatagramKind::Peers)
+            .handle_relay_packet(addr, None, &out[..n], RelayDatagramKind::Peers)
             .await;
         service.maybe_refresh_discovery(399).await;
         assert_eq!(service.pending_queries.len(), 1);
@@ -4304,7 +4437,7 @@ mod tests {
             let n = crate::relay_peers_encode(&msg, &mut out).unwrap();
             assert_eq!(relay_peers_nonce(&out[..n]), Some(nonce));
             assert_eq!(relay_peers_nonce(&out[..n - 1]), None);
-            svc.handle_relay_packet(addr, false, &out[..n], RelayDatagramKind::Peers)
+            svc.handle_relay_packet(addr, None, &out[..n], RelayDatagramKind::Peers)
                 .await;
             assert_eq!(
                 svc.pending_queries.contains_key(&(ep, nonce)),
@@ -4730,11 +4863,11 @@ mod tests {
         relay_hello_encode(&svc.hub.local_node_id(), &nonce, &mut hello);
         let mut buf = [0; UDP_CAP];
         let (n, _) = state.receive(&hello, &path, &mut buf, 1).unwrap();
-        svc.handle_relay_packet(addr, false, &buf[..n], RelayDatagramKind::Challenge)
+        svc.handle_relay_packet(addr, None, &buf[..n], RelayDatagramKind::Challenge)
             .await;
         let first = svc.relay_rtt_ms[&ep];
         svc.clock.advance_by_ms(1000);
-        svc.handle_relay_packet(addr, false, &buf[..n], RelayDatagramKind::Challenge)
+        svc.handle_relay_packet(addr, None, &buf[..n], RelayDatagramKind::Challenge)
             .await;
         assert_eq!(svc.relay_rtt_ms[&ep], first);
         svc.maybe_refresh_discovery(QUERY_TTL_MS).await;

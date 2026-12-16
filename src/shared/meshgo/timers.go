@@ -29,3 +29,15 @@ func (t *Timers) defaults() error {
 	}
 	return nil
 }
+
+// TCP relay settings mirror the Rust connector. A per-connection probe
+// does not change discovery intervals or perform a peer lookup.
+func (Timers) tcpHealthInterval() time.Duration { return 750 * time.Millisecond }
+func (Timers) tcpHealthProbes() uint8           { return 2 }
+func (Timers) tcpWriteTimeout() time.Duration   { return 5 * time.Second }
+func (Timers) tcpConnectTimeout() time.Duration { return 2 * time.Second }
+func (Timers) tcpReconnectDelay() time.Duration { return 200 * time.Millisecond }
+func (Timers) tcpQueueSize() int                { return 64 }
+func (t Timers) tcpReadTimeout() time.Duration {
+	return min(t.DiscoveryKeepaliveInterval, 42*time.Second) + 3*time.Second
+}

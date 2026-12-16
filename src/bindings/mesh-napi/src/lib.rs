@@ -1,4 +1,5 @@
 mod napi_sys;
+mod settings;
 
 use ncmesh::dns::Hosts;
 use std::collections::HashMap;
@@ -51,15 +52,14 @@ struct ClientContext {
 }
 
 struct LocalRelayEntry {
-    addr: SocketAddr,
-    runtime: Mutex<Option<tokio::runtime::Runtime>>,
-    task: Mutex<Option<JoinHandle<()>>>,
+    runtime: tokio::runtime::Runtime,
+    task: JoinHandle<()>,
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static CLIENTS: LazyLock<Mutex<HashMap<u64, Arc<ClientContext>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static LOCAL_RELAYS: LazyLock<Mutex<HashMap<u64, Arc<LocalRelayEntry>>>> =
+static LOCAL_RELAYS: LazyLock<Mutex<HashMap<u64, LocalRelayEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn redact_uri_for_diag(uri: &str) -> String {
@@ -975,9 +975,17 @@ unsafe extern "C" fn napi_start_local_relay_json(
                 relay.set_trace_hop(ncmesh::RelayHop::ephemeral_udp().map_err(|e| e.to_string())?);
                 let sock_id = [7u8; 16];
                 let t = tokio::spawn(async move {
-                    let mut in_buf = [0u8; UDP_CAP];
+                    let mut in_buf = [0u8; UDP_CAP + 1];
                     let mut out_buf = [0u8; UDP_CAP];
-                    while let Ok((n, peer)) = sock.recv_from(&mut in_buf).await {
+                    loop {
+                        let (n, peer) = match sock.recv_from(&mut in_buf).await {
+                            Ok((n, peer)) if n <= UDP_CAP => (n, peer),
+                            Ok(_) => continue,
+                            Err(_) => {
+                                tokio::time::sleep(settings::local_relay_retry_delay()).await;
+                                continue;
+                            }
+                        };
                         let Ok(in_path) = EncodedPath::from_sockets(&sock_id, 1, local, peer, &[])
                         else {
                             continue;
@@ -993,11 +1001,7 @@ unsafe extern "C" fn napi_start_local_relay_json(
                 Ok::<_, String>((local, t))
             })?;
             let relay_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            let entry = Arc::new(LocalRelayEntry {
-                addr,
-                runtime: Mutex::new(Some(rt)),
-                task: Mutex::new(Some(task)),
-            });
+            let entry = LocalRelayEntry { runtime: rt, task };
             LOCAL_RELAYS.lock().unwrap().insert(relay_id, entry);
             Ok(format!(
                 "{{\"relayId\":{relay_id},\"listenAddr\":\"{addr}\"}}"
@@ -1018,15 +1022,17 @@ unsafe extern "C" fn napi_stop_local_relay_json(
     };
     let (tx, rx) = oneshot::channel::<Result<String, String>>();
     let relay_id = raw.trim().parse::<u64>().unwrap_or(0);
-    if let Some(entry) = LOCAL_RELAYS.lock().unwrap().remove(&relay_id) {
-        let _ = entry.addr;
-        if let Some(t) = entry.task.lock().unwrap().take() {
-            t.abort();
-        }
-        if let Some(rt) = entry.runtime.lock().unwrap().take() {
-            rt.shutdown_background();
-        }
-        let _ = tx.send(Ok("{\"stopped\":true}".into()));
+    let entry = LOCAL_RELAYS.lock().unwrap().remove(&relay_id);
+    if let Some(entry) = entry {
+        // Resolve stop only after the worker has released its UDP socket.
+        // Leave the JavaScript thread free while cancellation completes.
+        let handle = entry.runtime.handle().clone();
+        entry.task.abort();
+        handle.spawn(async move {
+            let _ = entry.task.await;
+            entry.runtime.shutdown_background();
+            let _ = tx.send(Ok("{\"stopped\":true}".into()));
+        });
     } else {
         let _ = tx.send(Ok("{\"stopped\":false}".into()));
     }

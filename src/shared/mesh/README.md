@@ -161,7 +161,9 @@ and path probes. Handle commands and shutdown remain available.
 Drop the receiver to stop observing.
 
 `PeerEvent::Active` captures the selected path at connection, migration
-and any change to the reported hops. A received close preserves the
+and any change to the reported hops. It also reports the first authenticated
+data on a replacement TCP socket for the selected path. In that case the
+relay and circuit can be unchanged. A received close preserves the
 peer's code, including zero. A local close has no peer code. Raw messages
 cannot displace these events. Use the status snapshot for measurements
 and for silent peers that expire without sending a close.

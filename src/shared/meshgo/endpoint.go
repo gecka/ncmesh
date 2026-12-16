@@ -389,6 +389,12 @@ func (e *Endpoint) ingest(path route, raw []byte) {
 	}
 	var report *w.Forward
 	if relay := e.relays[path]; relay != nil {
+		if path.tcp {
+			relay.health = 0
+			if pkt.Forward != nil {
+				relay.health = 1
+			}
+		}
 		if pkt.Forward == nil {
 			e.relayPacket(relay, pkt)
 			return
@@ -462,7 +468,8 @@ func (e *Endpoint) transmit(r route, raw []byte) {
 	if e.closed || !r.addr.IsValid() || len(raw) == 0 {
 		return
 	}
-	if r.relayed() {
+	forward := r.relayed()
+	if forward {
 		raw = (&w.Packet{Forward: &w.Forward{Ttl: 4, Circuit: r.circuit[:], Inner: raw}}).Marshal()
 		r.circuit = [16]byte{}
 		if e.relays[r] == nil {
@@ -478,6 +485,9 @@ func (e *Endpoint) transmit(r route, raw []byte) {
 		if relay := e.relays[r]; relay != nil {
 			select {
 			case relay.out <- raw:
+				if forward && relay.health == 0 {
+					relay.health = 1
+				}
 			default:
 			}
 		}

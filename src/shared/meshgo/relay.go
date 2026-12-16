@@ -21,6 +21,7 @@ type relay struct {
 	retryRegistration time.Time
 	observed          netip.AddrPort
 	out               chan []byte
+	health            uint8 // guarded by Endpoint.mu, zero until the first forward
 	cancel            context.CancelFunc
 }
 
@@ -30,11 +31,15 @@ type lookup struct {
 }
 
 func (e *Endpoint) query(r *relay, id ID) {
-	if !r.scope[ID{}] && !r.scope[id] || len(r.pending) >= 512 {
+	if (r.tcp && r.out == nil) || (!r.scope[ID{}] && !r.scope[id]) || len(r.pending) >= 512 {
 		return
 	}
 	nonce := [16]byte(random(16))
 	r.pending[nonce] = lookup{id, time.Now()}
+	e.sendHello(r, nonce)
+}
+
+func (e *Endpoint) sendHello(r *relay, nonce [16]byte) {
 	e.send(r.route, &w.Packet{Hello: &w.Hello{Node: e.local.id[:], Nonce: nonce[:], Padding: make([]byte, 58)}})
 }
 
@@ -47,6 +52,9 @@ func (e *Endpoint) discover(p *peer) {
 }
 
 func (e *Endpoint) refresh(r *relay, now time.Time) {
+	if r.tcp && r.out == nil {
+		return
+	}
 	if now.Before(r.next) {
 		// Retry one unanswered listener registration without increasing
 		// the steady-state discovery rate on working relays.
@@ -167,7 +175,7 @@ func readFrame(r *bufio.Reader) ([]byte, error) {
 }
 
 func (e *Endpoint) trunk(ctx context.Context, r *relay) {
-	d := net.Dialer{Timeout: 2 * time.Second}
+	d := net.Dialer{Timeout: e.timers.tcpConnectTimeout()}
 	for ctx.Err() == nil {
 		conn, err := d.DialContext(ctx, "tcp", r.addr.String())
 		if err == nil {
@@ -176,17 +184,35 @@ func (e *Endpoint) trunk(ctx context.Context, r *relay) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(e.timers.tcpReconnectDelay()):
 		}
 	}
 }
 
 func (e *Endpoint) pump(ctx context.Context, r *relay, conn net.Conn) {
+	// Never carry frames or pending queries across registrations.
+	e.mu.Lock()
+	if e.closed || ctx.Err() != nil || e.relays[r.route] != r {
+		e.mu.Unlock()
+		conn.Close()
+		return
+	}
+	out := make(chan []byte, e.timers.tcpQueueSize())
+	r.out = out
+	r.health = 0
+	clear(r.pending)
+	r.next = time.Time{}
+	e.refresh(r, time.Now())
+	e.mu.Unlock()
+
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		reader := bufio.NewReader(conn)
 		for {
+			if err := conn.SetReadDeadline(time.Now().Add(e.timers.tcpReadTimeout())); err != nil {
+				return
+			}
 			data, err := readFrame(reader)
 			if err != nil {
 				return
@@ -194,22 +220,51 @@ func (e *Endpoint) pump(ctx context.Context, r *relay, conn net.Conn) {
 			e.ingest(r.route, data)
 		}
 	}()
-	defer func() { conn.Close(); <-done }()
-	e.mu.Lock()
-	r.next = time.Time{}
-	e.mu.Unlock()
+	defer func() {
+		conn.Close()
+		<-done
+		e.mu.Lock()
+		r.out = nil
+		e.mu.Unlock()
+	}()
+	health := time.NewTicker(e.timers.tcpHealthInterval())
+	defer health.Stop()
 	for {
 		select {
 		case <-done:
 			return
 		case <-ctx.Done():
 			return
-		case data := <-r.out:
-			conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		case <-health.C:
+			if !e.checkRelay(r) {
+				return
+			}
+		case data := <-out:
+			if err := conn.SetWriteDeadline(time.Now().Add(e.timers.tcpWriteTimeout())); err != nil {
+				return
+			}
 			frame := binary.AppendUvarint(nil, uint64(len(data)))
 			if _, err := conn.Write(append(frame, data...)); err != nil {
 				return
 			}
 		}
 	}
+}
+
+// Only received traffic resets the timer. A local write can succeed on
+// a disconnected TCP path. Probes carry no target or pending lookup.
+func (e *Endpoint) checkRelay(r *relay) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if r.health == 0 {
+		return true
+	}
+	if r.health > 1+e.timers.tcpHealthProbes() {
+		return false
+	}
+	if r.health > 1 {
+		e.sendHello(r, [16]byte(random(16)))
+	}
+	r.health++
+	return true
 }

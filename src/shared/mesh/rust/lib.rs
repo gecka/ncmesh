@@ -8,6 +8,7 @@ pub mod quality;
 mod trace;
 pub use trace::{RelayHop, RelayTrace};
 pub mod service;
+mod settings;
 pub mod store;
 pub mod stream;
 pub mod sys;

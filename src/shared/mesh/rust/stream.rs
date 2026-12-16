@@ -555,7 +555,7 @@ pub fn accept_retry_delay(error: io::Error, delay: Duration) -> io::Result<Durat
         io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported | io::ErrorKind::NotConnected => {
             Err(error)
         }
-        _ => Ok((delay * 2).clamp(Duration::from_millis(50), Duration::from_secs(1))),
+        _ => Ok(crate::settings::accept_retry_delay(delay)),
     }
 }
 

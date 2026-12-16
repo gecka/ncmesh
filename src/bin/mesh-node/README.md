@@ -33,6 +33,10 @@ Look for `transport=Direct(...)` and incoming `MESSAGE` lines on both peers.
 Press Ctrl+C in each terminal when finished. The example uses disposable
 state under `target/`, which Cargo can clean.
 
+Use `--observe-paths` with `run` to add `PATH active` and `PATH closed`
+lines. A confirmed TCP reconnection can refresh the active path without a
+change of relay. See the [handover checks](../../sim/README.md#tcp-handover).
+
 ## Relay pools
 
 `--relay pool.example:47620` and `--tcp-relay pool.example:443` can each

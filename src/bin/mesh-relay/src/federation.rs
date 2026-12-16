@@ -11,6 +11,8 @@ use ncmesh::{
 use ncmesh::protobuf::{self as pb, decode_endpoint, encode_endpoint};
 use ncmesh::quality::ProbeLoss;
 
+use crate::settings::Federation as Limits;
+
 const COOKIE: &[u8] = b"mesh/auth/cookie";
 const TRUNK_KEYS: &[u8] = b"mesh/auth/trunk-keys";
 const HRW: &[u8] = b"mesh/rendezvous";
@@ -42,26 +44,15 @@ const SIGNED_BLOB_CHUNK_CAP: usize = 1000;
 
 const COOKIE_BUCKET_MS: u64 = 15_000;
 const HANDSHAKE_TTL_MS: u64 = 10_000;
-const NEIGHBOR_IDLE_TIMEOUT_MS: u64 = 18_000;
 const LSA_TTL_MS: u64 = 45_000;
 const PRESENCE_TTL_MS: u64 = 35_000;
 const BRIDGE_TTL_MS: u64 = 45_000;
 const REASSEMBLY_TTL_MS: u64 = 10_000;
 
-const PING_INTERVAL_MS: u64 = 2_000;
 const GOSSIP_INTERVAL_MS: u64 = 5_000;
 const LSA_REFRESH_INTERVAL_MS: u64 = 12_000;
 const DIAL_RETRY_INTERVAL_MS: u64 = 1_500;
 const PRESENCE_REPUBLISH_MS: u64 = 8_000;
-
-// At 100 ms per tick this refreshes 8192 records in 25.6 s, within
-// the 35 s presence lifetime. Reserve separate capacity for queries.
-const PRESENCE_BATCH: usize = 32;
-const QUERY_BATCH: usize = 4;
-const MAX_OUTBOX: usize = 2048;
-const BULK_LIMIT: usize = MAX_OUTBOX - 64;
-const BIND_RESERVE: usize = 4;
-const TARGET_COOLDOWN_MS: u64 = 60_000;
 
 const MAX_PENDING_HANDSHAKES: usize = 24;
 const MAX_AUTO_GOSSIP_PEERS: usize = 20;
@@ -274,7 +265,7 @@ impl TrunkQuality {
         let Some(elapsed) = now_ms.checked_sub(sent_ms) else {
             return;
         };
-        if self.pending != Some(sent_ms) || elapsed >= PING_INTERVAL_MS {
+        if self.pending != Some(sent_ms) || elapsed >= Limits::ping_interval_ms() {
             return;
         }
         self.pending = None;
@@ -368,7 +359,7 @@ impl ReceiveKey {
         // A second head or second tail has the same sequence and was
         // rejected by the replay window. Pieces cannot cross receive generations.
         self.partial
-            .retain(|first, _| self.data.highest.saturating_sub(*first) <= REPLAY_WIDTH);
+            .retain(|first, _| self.data.highest.saturating_sub(*first) <= Limits::replay_width());
         if let Some(mut other) = self.partial.remove(&start) {
             if kind == INNER_HEAD {
                 return Some([body, &other].concat());
@@ -389,16 +380,15 @@ impl ReceiveKey {
 
 // One epoch per 64-bit word. A jump, including over a full window,
 // requires no shifts and cannot resurrect stale bits on ring wrap.
-const REPLAY_WIDTH: u64 = 256;
 #[derive(Default)]
 struct ReplayWindow {
     highest: u64,
-    words: [(u64, u64); (REPLAY_WIDTH as usize / 64) + 1],
+    words: [(u64, u64); (Limits::replay_width() as usize / 64) + 1],
 }
 
 impl ReplayWindow {
     fn accept(&mut self, seq: u64) -> bool {
-        if seq == 0 || self.highest.saturating_sub(seq) >= REPLAY_WIDTH {
+        if seq == 0 || self.highest.saturating_sub(seq) >= Limits::replay_width() {
             return false;
         }
         let epoch = seq / 64;
@@ -587,7 +577,10 @@ impl BridgeTable {
             .get(&(relay, slot))
             .and_then(|id| self.by_vcid.get(id))
             .is_some_and(|entry| entry.expires_ms > now);
-        if !exists && self.reverse_counts.get(&neighbor).copied().unwrap_or(0) >= MAX_BRIDGES / 4 {
+        if !exists
+            && self.reverse_counts.get(&neighbor).copied().unwrap_or(0)
+                >= Limits::per_neighbor_share(MAX_BRIDGES)
+        {
             return None;
         }
         let entry = self.get_or_insert(relay, slot, None, now, taken)?;
@@ -802,8 +795,8 @@ impl FederationEngine {
             local_presence_seq: 0,
             local_published_at: HashMap::new(),
             presence_cursor: 0,
-            publications_left: PRESENCE_BATCH,
-            query_replies_left: QUERY_BATCH,
+            publications_left: Limits::presence_batch(),
+            query_replies_left: Limits::query_batch(),
             next_msg_id: 1,
             outbox: Vec::new(),
             newly_needed_tcp_peers: Vec::new(),
@@ -945,7 +938,7 @@ impl FederationEngine {
     }
 
     fn enqueue(&mut self, packet: OutboundTrunkPacket) {
-        if self.outbox.len() < MAX_OUTBOX {
+        if self.outbox.len() < Limits::outbox_capacity() {
             self.outbox.push(packet);
         }
     }
@@ -1098,6 +1091,15 @@ impl FederationEngine {
         live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
         now_ms: u64,
     ) {
+        self.tick_and_retire_tcp(live_local_clients, now_ms);
+    }
+
+    pub(crate) fn tick_and_retire_tcp(
+        &mut self,
+        live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
+        now_ms: u64,
+    ) -> Vec<SocketAddr> {
+        let mut retired = Vec::new();
         self.outbound_hs
             .retain(|_, h| now_ms.saturating_sub(h.started_ms) <= HANDSHAKE_TTL_MS);
         self.cooldown.retain(|_, expiry| now_ms < *expiry);
@@ -1112,7 +1114,7 @@ impl FederationEngine {
         self.presence_by_client.retain(|_, l| !l.is_empty());
 
         for neighbor in self.neighbors.values_mut() {
-            neighbor.replies_left = QUERY_BATCH / 2;
+            neighbor.replies_left = Limits::queries_per_neighbor();
             if neighbor
                 .previous
                 .as_ref()
@@ -1127,11 +1129,16 @@ impl FederationEngine {
         let dead_ids: Vec<NodeId> = self
             .neighbors
             .iter()
-            .filter(|(_, n)| now_ms.saturating_sub(n.last_rx_ms) > NEIGHBOR_IDLE_TIMEOUT_MS)
+            .filter(|(_, n)| {
+                now_ms.saturating_sub(n.last_rx_ms) > Limits::neighbor_timeout_ms(n.ep.is_tcp)
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in dead_ids {
             if let Some(removed) = self.neighbors.remove(&id) {
+                if removed.ep.is_tcp {
+                    retired.push(removed.ep.addr);
+                }
                 if self.neighbor_by_ep.get(&removed.ep) == Some(&id) {
                     self.neighbor_by_ep.remove(&removed.ep);
                 }
@@ -1178,15 +1185,15 @@ impl FederationEngine {
                 continue;
             }
             let target = &self.targets[&key];
-            if !target.is_static && target.failed_dials >= 8 {
+            if !target.is_static && target.failed_dials >= Limits::max_failed_dials() {
                 self.targets.remove(&key);
                 for (is_tcp, addr) in [(false, udp_opt), (true, tcp_opt)] {
                     if let Some(addr) = addr {
                         self.outbound_hs.remove(&TrunkEndpoint { addr, is_tcp });
-                        if self.cooldown.len() < MAX_AUTO_GOSSIP_PEERS * 16 {
+                        if self.cooldown.len() < Limits::max_cooldowns(MAX_AUTO_GOSSIP_PEERS) {
                             self.cooldown.insert(
                                 SubnetBucket::from_addr(addr),
-                                now_ms.saturating_add(TARGET_COOLDOWN_MS),
+                                now_ms.saturating_add(Limits::target_cooldown_ms()),
                             );
                         }
                     }
@@ -1222,10 +1229,9 @@ impl FederationEngine {
         // Close the previous sample and send one new authenticated probe.
         let neighbor_ids: Vec<NodeId> = self.neighbors.keys().copied().collect();
         for nid in neighbor_ids {
-            let should_ping = self
-                .neighbors
-                .get(&nid)
-                .is_some_and(|n| now_ms.saturating_sub(n.last_ping_ms) >= PING_INTERVAL_MS);
+            let should_ping = self.neighbors.get(&nid).is_some_and(|n| {
+                now_ms.saturating_sub(n.last_ping_ms) >= Limits::ping_interval_ms()
+            });
             if should_ping {
                 if let Some(n) = self.neighbors.get_mut(&nid) {
                     n.last_ping_ms = now_ms;
@@ -1252,20 +1258,20 @@ impl FederationEngine {
             self.broadcast_gossip(now_ms);
         }
 
-        self.publications_left = PRESENCE_BATCH + BIND_RESERVE;
-        self.query_replies_left = QUERY_BATCH;
+        self.publications_left = Limits::presence_batch() + Limits::bind_reserve();
+        self.query_replies_left = Limits::query_batch();
         let live: HashSet<_> = live_local_clients
             .iter()
             .map(|&(id, slot, _)| (id, slot))
             .collect();
         self.local_published_at.retain(|key, _| live.contains(key));
         if self.directory.is_empty() {
-            return;
+            return retired;
         }
         // Keep the cursor when topology changes invalidate every timestamp.
         // Repeated churn must not starve the end of the slot list.
         for _ in 0..live_local_clients.len() {
-            if self.publications_left <= BIND_RESERVE {
+            if self.publications_left <= Limits::bind_reserve() {
                 break;
             }
             self.presence_cursor %= live_local_clients.len();
@@ -1273,6 +1279,7 @@ impl FederationEngine {
             self.presence_cursor += 1;
             self.publish_local_client_presence(id, slot, addr, now_ms);
         }
+        retired
     }
 
     fn sign_presence(
@@ -1306,7 +1313,7 @@ impl FederationEngine {
         }
         let key = (client_id, slot_idx);
         if self.publications_left == 0
-            || self.outbox.len() + HRW_REPLICAS * SIGNED_BLOB_CHUNKS > BULK_LIMIT
+            || self.outbox.len() + HRW_REPLICAS * SIGNED_BLOB_CHUNKS > Limits::bulk_limit()
             || self
                 .local_published_at
                 .get(&key)
@@ -1435,7 +1442,14 @@ impl FederationEngine {
         }
         .encode()
         .len();
-        if d.len() < needed || !self.hello_work.take(now_ms, ep.addr, 16, 128) {
+        if d.len() < needed
+            || !self.hello_work.take(
+                now_ms,
+                ep.addr,
+                Limits::hellos_per_source(),
+                Limits::hello_budget(),
+            )
+        {
             return;
         }
         let tag = self.cookie_tag(bucket, ep, &sender_id, &nonce);
@@ -1488,7 +1502,7 @@ impl FederationEngine {
             return;
         };
         if blob.len().div_ceil(AUTH_CHUNK_CAP) != AUTH_CHUNKS
-            || self.outbox.len() + AUTH_CHUNKS > MAX_OUTBOX
+            || self.outbox.len() + AUTH_CHUNKS > Limits::outbox_capacity()
         {
             return;
         }
@@ -1590,10 +1604,12 @@ impl FederationEngine {
             return;
         }
         let completed = self.inbound_hs.swap_remove(slot);
-        if !self
-            .auth_work
-            .take(now_ms, ep.addr, 4, MAX_PENDING_HANDSHAKES)
-        {
+        if !self.auth_work.take(
+            now_ms,
+            ep.addr,
+            Limits::auth_per_source(),
+            MAX_PENDING_HANDSHAKES,
+        ) {
             return;
         }
         // Consume before expensive verification, even if the signature is
@@ -1622,7 +1638,8 @@ impl FederationEngine {
             (None, sender_id, init_nonce),
             now_ms.saturating_add(2 * COOKIE_BUCKET_MS),
         );
-        if !self.can_install(sender_id, ep, now_ms) || self.outbox.len() + AUTH_CHUNKS > MAX_OUTBOX
+        if !self.can_install(sender_id, ep, now_ms)
+            || self.outbox.len() + AUTH_CHUNKS > Limits::outbox_capacity()
         {
             return;
         }
@@ -1879,7 +1896,7 @@ impl FederationEngine {
                 last_ping_ms: now_ms,
                 pongs: WorkWindow::default(),
                 queries: WorkWindow::default(),
-                replies_left: QUERY_BATCH / 2,
+                replies_left: Limits::queries_per_neighbor(),
             },
         );
 
@@ -2037,7 +2054,11 @@ impl FederationEngine {
         match inner_kind {
             INNER_PING
                 if pb::Ping::read(body).is_some()
-                    && self.neighbors.get_mut(&neighbor_id)?.pongs.take(now_ms, 8) =>
+                    && self
+                        .neighbors
+                        .get_mut(&neighbor_id)?
+                        .pongs
+                        .take(now_ms, Limits::pongs_per_neighbor()) =>
             {
                 self.send_mac_frame_to_neighbor(neighbor_id, INNER_PONG, body);
             }
@@ -2068,7 +2089,7 @@ impl FederationEngine {
                     .neighbors
                     .get_mut(&neighbor_id)?
                     .queries
-                    .take(now_ms, 32) =>
+                    .take(now_ms, Limits::queries_per_second()) =>
             {
                 self.on_route_query(neighbor_id, body, live_local_clients, now_ms)
             }
@@ -2203,7 +2224,7 @@ impl FederationEngine {
     }
 
     fn send_pk_to_neighbor(&mut self, neighbor_id: NodeId, owner_id: NodeId, pk: &PublicKey) {
-        if self.outbox.len() + PK_CHUNKS > BULK_LIMIT {
+        if self.outbox.len() + PK_CHUNKS > Limits::bulk_limit() {
             return;
         }
         let msg_id = self.alloc_msg_id();
@@ -2245,7 +2266,7 @@ impl FederationEngine {
         if !self.reassemblies.contains_key(&rkey)
             && (self.reassemblies.len() >= MAX_REASSEMBLIES
                 || self.reassemblies.keys().filter(|k| k.0 == rkey.0).count()
-                    >= MAX_REASSEMBLIES / 4)
+                    >= Limits::per_neighbor_share(MAX_REASSEMBLIES))
         {
             return;
         }
@@ -2276,7 +2297,7 @@ impl FederationEngine {
                 .values()
                 .filter(|(_, _, via)| *via == from_neighbor)
                 .count()
-                >= MAX_GRAPH_RELAYS / 4
+                >= Limits::per_neighbor_share(MAX_GRAPH_RELAYS)
         {
             return;
         }
@@ -2294,7 +2315,10 @@ impl FederationEngine {
     ) {
         let msg_id = self.alloc_msg_id();
         let total = blob.len().div_ceil(SIGNED_BLOB_CHUNK_CAP);
-        if total == 0 || total > SIGNED_BLOB_CHUNKS || self.outbox.len() + total > BULK_LIMIT {
+        if total == 0
+            || total > SIGNED_BLOB_CHUNKS
+            || self.outbox.len() + total > Limits::bulk_limit()
+        {
             return;
         }
         for idx in 0..total {
@@ -2416,7 +2440,7 @@ impl FederationEngine {
         if !self.reassemblies.contains_key(&rkey)
             && (self.reassemblies.len() >= MAX_REASSEMBLIES
                 || self.reassemblies.keys().filter(|k| k.0 == rkey.0).count()
-                    >= MAX_REASSEMBLIES / 4)
+                    >= Limits::per_neighbor_share(MAX_REASSEMBLIES))
         {
             return;
         }
@@ -2964,13 +2988,13 @@ mod routing_tests {
         assert_eq!(old.neighbor_id(udp), Some(host.local_id));
         assert!(handshake(&mut replacement, &mut host, udp, 1_000));
         assert!(!host.has_neighbor(&old.local_id));
-        host.on_tick(&[], NEIGHBOR_IDLE_TIMEOUT_MS + 2);
+        host.on_tick(&[], Limits::neighbor_timeout_ms(false) + 2);
         assert_eq!(host.neighbor_id(udp), Some(replacement.local_id));
         assert!(handshake(
             &mut replacement,
             &mut host,
             tcp,
-            NEIGHBOR_IDLE_TIMEOUT_MS + 3
+            Limits::neighbor_timeout_ms(false) + 3
         ));
         assert_eq!(replacement.neighbor_id(tcp), Some(host.local_id));
         assert_eq!(host.neighbor_id(tcp), Some(replacement.local_id));
@@ -2992,12 +3016,19 @@ mod routing_tests {
             &mut direct,
             &mut host,
             next,
-            NEIGHBOR_IDLE_TIMEOUT_MS + 4
+            Limits::neighbor_timeout_ms(false) + 4
         ));
         assert_eq!(host.neighbor_id(next), Some(direct.local_id));
         assert!(host.has_neighbor(&replacement.local_id));
         assert_eq!(host.relay_pks.len(), MAX_GRAPH_RELAYS);
         assert_eq!(host.short_to_full.len(), MAX_GRAPH_RELAYS);
+
+        // Only the TCP path goes stale after three missed ping intervals.
+        let deadline = Limits::neighbor_timeout_ms(false) + 3 + Limits::neighbor_timeout_ms(true);
+        assert!(host.tick_and_retire_tcp(&[], deadline).is_empty());
+        assert_eq!(host.tick_and_retire_tcp(&[], deadline + 1), [tcp.addr]);
+        assert!(host.neighbor_id(tcp).is_none());
+        assert_eq!(host.neighbor_id(next), Some(direct.local_id));
     }
 
     #[test]
@@ -3009,7 +3040,8 @@ mod routing_tests {
             .flat_map(|i| [i, i.saturating_sub(255), i.saturating_sub(256), i / 2])
             .chain([5000, 4745, 4744, 5000, u64::MAX, u64::MAX - 255, 0, 5000])
         {
-            let expected = seq != 0 && high.saturating_sub(seq) < REPLAY_WIDTH && seen.insert(seq);
+            let expected =
+                seq != 0 && high.saturating_sub(seq) < Limits::replay_width() && seen.insert(seq);
             assert_eq!(w.accept(seq), expected);
             high = high.max(seq);
         }
@@ -3019,7 +3051,7 @@ mod routing_tests {
     fn reverse_bridge_allowance_recovers_on_expiry() {
         let mut table = BridgeTable::new();
         let owner = NodeId([1; 48]);
-        for slot in 0..(MAX_BRIDGES / 4) as u16 {
+        for slot in 0..(Limits::per_neighbor_share(MAX_BRIDGES)) as u16 {
             table.reverse(owner, [1; 8], slot, 0, |_| false).unwrap();
         }
         assert!(table.reverse(owner, [1; 8], 3000, 0, |_| false).is_none());
@@ -3524,19 +3556,19 @@ mod routing_tests {
         assert_eq!(choose(24), 1); // Equal score, fewer trunks.
         link.ping(0);
         link.pong(1, 2); // Wrong timestamp.
-        link.pong(0, PING_INTERVAL_MS); // Too late.
-        link.ping(PING_INTERVAL_MS);
+        link.pong(0, Limits::ping_interval_ms()); // Too late.
+        link.ping(Limits::ping_interval_ms());
         assert_eq!(link.cost_ms(), 41);
         assert_eq!(choose(link.cost_ms()), 2);
-        link.pong(0, PING_INTERVAL_MS + 1);
+        link.pong(0, Limits::ping_interval_ms() + 1);
         assert_eq!(link.cost_ms(), 41);
         for i in 1..=16 {
-            let sent = i * PING_INTERVAL_MS;
+            let sent = i * Limits::ping_interval_ms();
             link.pong(sent, sent + 10);
             let cost = link.cost_ms();
             link.pong(sent, sent + 300); // No double credit.
             assert_eq!(cost, link.cost_ms());
-            link.ping(sent + PING_INTERVAL_MS);
+            link.ping(sent + Limits::ping_interval_ms());
         }
         assert_eq!(choose(link.cost_ms()), 1);
     }
@@ -3733,25 +3765,28 @@ mod routing_tests {
             .map(|i| (NodeId([i; 48]), u16::from(i), None))
             .collect::<Vec<_>>();
         engine.on_tick(&clients, 100);
-        assert_eq!(engine.local_presence_seq, PRESENCE_BATCH as u64);
+        assert_eq!(engine.local_presence_seq, Limits::presence_batch() as u64);
         assert!(engine.local_published_at.contains_key(&(clients[0].0, 1)));
         engine.local_published_at.clear();
         engine.on_tick(&clients, 200);
-        assert_eq!(engine.local_presence_seq, (2 * PRESENCE_BATCH) as u64);
+        assert_eq!(
+            engine.local_presence_seq,
+            (2 * Limits::presence_batch()) as u64
+        );
         assert!(engine.local_published_at.contains_key(&(clients[32].0, 33)));
-        assert_eq!(engine.publications_left, BIND_RESERVE);
+        assert_eq!(engine.publications_left, Limits::bind_reserve());
         engine.publish_local_client_presence(NodeId([222; 48]), 222, None, 201);
         assert!(
             engine
                 .local_published_at
                 .contains_key(&(NodeId([222; 48]), 222))
         );
-        for _ in 0..MAX_OUTBOX + 1 {
+        for _ in 0..Limits::outbox_capacity() + 1 {
             engine.enqueue(OutboundTrunkPacket {
                 dst: ep,
                 payload: Vec::new(),
             });
         }
-        assert_eq!(engine.drain_outbox().len(), MAX_OUTBOX);
+        assert_eq!(engine.drain_outbox().len(), Limits::outbox_capacity());
     }
 }

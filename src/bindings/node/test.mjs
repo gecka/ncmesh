@@ -189,3 +189,15 @@ test('end-to-end relayed MeshClient tunnel streams 1 MiB over PORT_WEB and PORT_
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('stopping a local relay releases its UDP port before resolving', async () => {
+  const relay = await startLocalRelay('127.0.0.1:0');
+  assert.deepEqual(await relay.stop(), { stopped: true });
+  const replacement = await startLocalRelay(relay.listenAddr);
+  try {
+    assert.deepEqual(await relay.stop(), { stopped: false });
+    assert.equal(replacement.listenAddr, relay.listenAddr);
+  } finally {
+    await replacement.stop();
+  }
+});

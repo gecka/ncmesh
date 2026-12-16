@@ -1,4 +1,5 @@
 pub mod federation;
+mod settings;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -1312,7 +1313,13 @@ impl RelayServer {
         self.stats
             .active_circuits
             .store(circuits as u64, Ordering::Relaxed);
-        self.federation.on_tick(&self.live_clients, now);
+        // A TCP socket can still accept writes long after its route is
+        // gone. Retire it before dispatching the next handshake.
+        for addr in self.federation.tick_and_retire_tcp(&self.live_clients, now) {
+            if let Some(conn) = self.outbound_tcp_trunks.remove(&addr) {
+                conn.stop().await;
+            }
+        }
         if !self.pending_bind_lookups.is_empty() {
             self.complete_ready_bind_lookups(&[], now).await;
         }
@@ -1431,7 +1438,7 @@ impl RelayServer {
                             }
                             Err(err) => {
                                 warn!("UDP recv_from error: {err}");
-                                udp_retry=Some(tokio::time::Instant::now()+Duration::from_millis(100));
+                                udp_retry=Some(tokio::time::Instant::now()+settings::socket_retry_delay());
                             }
                         }
                     }
@@ -1477,7 +1484,7 @@ impl RelayServer {
                             }
                             Err(err) => {
                                 warn!("UDP recv_from error on socket {idx}: {err}");
-                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                tokio::time::sleep(settings::socket_retry_delay()).await;
                             }
                         }
                     }

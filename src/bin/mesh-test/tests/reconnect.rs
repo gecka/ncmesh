@@ -135,6 +135,15 @@ async fn closing_responder_can_restart_on_a_new_port_while_the_initiator_stays_u
 // The relay observes a new client address and port on each handover.
 #[tokio::test]
 async fn live_tcp_stream_survives_network_changes() -> anyhow::Result<()> {
+    tcp_handover(None).await
+}
+
+#[tokio::test]
+async fn live_tcp_stream_survives_network_changes_short_keepalive() -> anyhow::Result<()> {
+    tcp_handover(Some(Duration::from_millis(500))).await
+}
+
+async fn tcp_handover(keepalive: Option<Duration>) -> anyhow::Result<()> {
     use mesh_relay::{RelayConfig, RelayServer};
     use ncmesh::service::PeerConfig;
     use tokio::net::{TcpListener, TcpStream};
@@ -158,6 +167,7 @@ async fn live_tcp_stream_survives_network_changes() -> anyhow::Result<()> {
     let proxy = TcpListener::bind(bind).await?;
     let endpoint = proxy.local_addr()?;
     let (change, mut changes) = mpsc::channel::<bool>(1);
+    let (offline, mut disconnected) = mpsc::channel(1);
     let (online, mut connected) = mpsc::channel(1);
     let network = tokio::spawn(async move {
         let mut retired = Vec::new();
@@ -174,6 +184,7 @@ async fn live_tcp_stream_survives_network_changes() -> anyhow::Result<()> {
                 },
                 _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => break,
             }
+            offline.send(index).await.unwrap();
         }
     });
     let a = tempdir()?;
@@ -192,14 +203,13 @@ async fn live_tcp_stream_survives_network_changes() -> anyhow::Result<()> {
         });
         cfg.relay_only = true;
         cfg.auto_upgrade_direct = false;
-        cfg.discovery_fast_interval = Duration::from_millis(100);
-        cfg.discovery_keepalive_interval = Duration::from_millis(300);
-        cfg.direct_keepalive_interval = Duration::from_millis(300);
-        cfg.direct_dead_timeout = Duration::from_millis(900);
+        if let Some(interval) = keepalive {
+            cfg.discovery_keepalive_interval = interval;
+        }
     }
-    let (client, rx, worker) = MeshService::start(ca).await?;
+    let (client, rx, mut client_events, worker) = MeshService::start_observed(ca).await?;
     let (dialer, _) = MeshStreamMux::new(client.clone(), rx);
-    let (host, rx, server_task) = MeshService::start(cb).await?;
+    let (host, rx, mut host_events, server_task) = MeshService::start_observed(cb).await?;
     let (server, _) = MeshStreamMux::new(host.clone(), rx);
     let mut listener = server.listen(7).await?;
     let target = host.local_node_id();
@@ -208,20 +218,29 @@ async fn live_tcp_stream_survives_network_changes() -> anyhow::Result<()> {
         .await?
         .unwrap();
     assert_eq!(id, client.local_node_id());
+    let mut last_client = None;
+    let mut last_host = None;
     for (i, silent) in [None, Some(false), Some(true)].into_iter().enumerate() {
+        let start = std::time::Instant::now();
         if let Some(silent) = silent {
             change.send(silent).await?;
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), disconnected.recv()).await?,
+                Some(i - 1)
+            );
         }
+        // Queue data after losing the old path, before waiting for a redial.
+        let message = vec![i as u8; 8192];
+        tokio::time::timeout(Duration::from_secs(2), tx.write_all(&message)).await??;
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(6), connected.recv())
                 .await
                 .unwrap_or_else(|_| panic!("no TCP reconnect after network change {i}")),
             Some(i)
         );
+        let connected_time = start.elapsed();
         tokio::time::timeout(Duration::from_secs(10), async {
-            let message = vec![i as u8; 8192];
             let mut copy = vec![0; message.len()];
-            tx.write_all(&message).await.unwrap();
             rx.read_exact(&mut copy).await.unwrap();
             assert_eq!(copy, message);
             rx.write_u8(40 + i as u8).await.unwrap();
@@ -229,9 +248,41 @@ async fn live_tcp_stream_survives_network_changes() -> anyhow::Result<()> {
         })
         .await
         .unwrap_or_else(|_| panic!("no bidirectional stream progress on network {i}"));
-        assert!(
-            matches!(client.peer_status(target).await.unwrap().transport,Some(TransportKind::RelayedTcp {relay,..}) if relay==endpoint)
-        );
+        if i > 0 {
+            eprintln!(
+                "discovery {keepalive:?}, handover {i} reconnected in {connected_time:?}, two-way progress in {:?}",
+                start.elapsed()
+            );
+        }
+        for (peer, remote, changes, previous, tcp) in [
+            (&client, target, &mut client_events, &mut last_client, true),
+            (&host, id, &mut host_events, &mut last_host, false),
+        ] {
+            let current = peer.peer_status(remote).await.unwrap();
+            let mut active = 0;
+            while let Ok(event) = changes.try_recv() {
+                let PeerEvent::Active(status) = event else {
+                    panic!("handover must keep the same session");
+                };
+                assert!(status.connected && status.peer_id == remote);
+                match status.transport {
+                    Some(TransportKind::RelayedTcp { relay, .. }) if tcp => {
+                        assert!(relay == endpoint)
+                    }
+                    Some(TransportKind::Relayed { relay, .. }) if !tcp => assert!(relay == udp),
+                    _ => panic!("unexpected handover transport"),
+                }
+                active += 1;
+                *previous = Some(status);
+            }
+            assert!(
+                active > 0,
+                "missing path confirmation at handover {i}, TCP side {tcp}"
+            );
+            let last = previous.as_ref().expect("missing initial connection event");
+            assert!(current.connected && current.floor == last.floor);
+            assert!(current.transport == last.transport && current.relay_trace == last.relay_trace);
+        }
     }
     drop(change);
     network.await?;
