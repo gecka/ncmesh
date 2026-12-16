@@ -29,6 +29,7 @@
 9 enrollment ncmesh service::tests::failed_peer_save_restores_the_dial_and_reuses_its_connector
 9 enrollment meshgo-tests TestInviteAndReopen
 
+10 shutdown meshgo-tests TestStreamWindowProgress
 10 shutdown ncmesh stream::tests::graceful_shutdown_delivers_tail_before_mux_stops
 10 shutdown ncmesh stream::tests::lossy_and_reordered_udp_link_recovers_200k_stream_via_sack_and_rto
 10 shutdown reconnect live_tcp_stream_survives_network_changes

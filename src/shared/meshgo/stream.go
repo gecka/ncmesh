@@ -150,6 +150,8 @@ type Conn struct {
 	cwnd                                     uint32
 	srtt, rto                                time.Duration
 	lastProgress                             time.Time
+	writers                                  int
+	probeDelay                               time.Duration
 	e                                        *Endpoint
 	p                                        *peer
 	id                                       uint64
@@ -252,6 +254,16 @@ func (s *Conn) window() uint32 { return window - uint32(len(s.queue)+len(s.reord
 func (s *Conn) Write(data []byte) (int, error) {
 	s.e.mu.Lock()
 	defer s.e.mu.Unlock()
+	// A zero window can block the very first byte, before there is a
+	// segment in sent. Keep the same deadline across wakes and writers.
+	if len(data) != 0 {
+		if s.writers == 0 && len(s.sent) == 0 {
+			s.lastProgress = time.Now()
+			s.probeDelay = 0
+		}
+		s.writers++
+		defer func() { s.writers-- }()
+	}
 	n := 0
 	for {
 		if s.closed || s.writeClosed {
@@ -417,20 +429,24 @@ func (s *Conn) tick(now time.Time) {
 		}
 		return
 	}
-	if s.closed && now.Sub(s.closeTime) > 30*time.Second {
+	if s.closed && now.Sub(s.closeTime) >= s.e.timers.streamStallTimeout() {
 		s.abort(net.ErrClosed, true)
 		return
 	}
+	if len(s.sent) == 0 && s.writers == 0 {
+		return
+	}
+	if now.Sub(s.lastProgress) >= s.e.timers.streamStallTimeout() {
+		s.abort(os.ErrDeadlineExceeded, true)
+		return
+	}
 	if s.peerWindow == 0 {
-		if now.Sub(s.lastProbe) < 200*time.Millisecond {
+		if now.Sub(s.lastProbe) < s.probeDelay {
 			return
 		}
 		s.send(probe|ack, s.sendNext, nil)
 		s.lastProbe = now
-		return
-	}
-	if len(s.sent) > 0 && now.Sub(s.lastProgress) > 30*time.Second {
-		s.abort(os.ErrDeadlineExceeded, true)
+		s.probeDelay = min(s.e.timers.maxWindowProbeInterval(), max(s.e.timers.windowProbeInterval(), 2*s.probeDelay))
 		return
 	}
 	timedOut := false
@@ -463,8 +479,8 @@ func (s *Conn) acknowledge(v *w.Stream, source *session, number uint64) {
 	// A stale advertisement can still carry useful ACKs or data. Track the
 	// newest window per stream, with record numbering restarting on rekey.
 	if source == s.p.current && (number >= s.nextWindowRecord || !bytes.Equal(source.sid, s.windowSession)) {
-		if s.peerWindow == 0 && v.Window > 0 {
-			s.lastProgress = now
+		if v.Window > 0 {
+			s.probeDelay = 0
 		}
 		s.windowSession = source.sid
 		s.nextWindowRecord = number + 1
