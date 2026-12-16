@@ -178,14 +178,17 @@ func loadSeed(path string) ([]byte, error) {
 // Publish only a complete file. Another store sharing this directory may
 // already have won, in which case every caller loads the winning seed.
 func publishSeed(path string) error {
+	root := random(32)
+	defer clear(root)
+	if handled, err := publishUnnamed(path, root); handled {
+		return err
+	}
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, ".mesh-seed-*.tmp")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
-	root := random(32)
-	defer clear(root)
 	if _, err = f.Write(root); err == nil {
 		err = f.Sync()
 	}

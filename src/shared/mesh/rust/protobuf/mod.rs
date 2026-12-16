@@ -13,7 +13,7 @@ impl From<&[u8]> for Span {
         Self {
             // The C writer may call memcpy even for an empty repeated field.
             data: if value.is_empty() {
-                b"\0".as_ptr()
+                c"".as_ptr().cast()
             } else {
                 value.as_ptr()
             },

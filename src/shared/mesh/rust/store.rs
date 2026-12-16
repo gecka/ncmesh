@@ -684,9 +684,52 @@ fn publish_seed(tmp: &Path, path: &Path) -> io::Result<()> {
     }
 }
 
+fn write_root_seed(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    // When supported, an interrupted writer leaves no named plaintext
+    // staging file. linkat publishes the synced inode without replacement.
+    #[cfg(target_os = "linux")]
+    if let Some(parent) = path.parent() {
+        use std::{
+            ffi::CString,
+            os::{
+                fd::AsRawFd,
+                unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+            },
+        };
+        if let Ok(mut f) = OpenOptions::new()
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_TMPFILE)
+            .open(parent)
+        {
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            let to = CString::new(path.as_os_str().as_bytes())?;
+            // SAFETY: f is live and both path strings are NUL-terminated.
+            if unsafe {
+                libc::linkat(
+                    f.as_raw_fd(),
+                    c"".as_ptr(),
+                    libc::AT_FDCWD,
+                    to.as_ptr(),
+                    libc::AT_EMPTY_PATH,
+                )
+            } == 0
+            {
+                return sync_parent_dir(parent);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                return Err(err);
+            }
+        }
+    }
+    write_staged(path, bytes, true, |tmp| publish_seed(tmp, path))
+}
+
 fn create_or_load_root_seed(path: &Path) -> io::Result<SigningSeed> {
     let root = SigningSeed::generate().map_err(|e| io::Error::other(e.to_string()))?;
-    match write_staged(path, root.as_bytes(), true, |tmp| publish_seed(tmp, path)) {
+    match write_root_seed(path, root.as_bytes()) {
         Ok(()) => Ok(SigningSeed::derive_from_root(root.as_bytes())),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => derive_from_root_file(path),
         Err(e) => Err(e),
