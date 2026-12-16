@@ -2368,7 +2368,7 @@ mod tests {
         seg.seq += 1;
         seg.flags = FLAG_DATA | FLAG_ACK;
         seg.payload = vec![1];
-        m.on_wire_segment(peer_id, seg);
+        m.on_wire_segment(peer_id, seg.clone());
         assert_eq!(writer.read(&mut [0; 1]).await.unwrap(), 0);
         assert_eq!(m.streams[&key].peer_rwnd_segs, 64);
         // No await while filling the command queue on this single-thread runtime.
@@ -2388,6 +2388,33 @@ mod tests {
         h.all_statuses().await;
         m.flush_all();
         assert!(!m.streams[&key].ack_dirty && m.immediate_ctrl.is_empty());
+
+        // The peer closed only its write half. A slow reader can still answer
+        // window probes, even if it cannot accept our last byte yet.
+        seg.flags = FLAG_ACK;
+        seg.payload.clear();
+        seg.rwnd_segs = 0;
+        m.on_wire_segment(peer_id, seg.clone());
+        writer.write_all(&[1]).await.unwrap();
+        m.flush_all();
+        assert!(m.streams[&key].tx_inflight.is_empty());
+        h.clock().advance_by_ms(WIN_PROBE_INTERVAL_MS);
+        m.on_tick();
+        assert_eq!(m.immediate_ctrl[0].1.flags, FLAG_ACK | FLAG_WIN_PROBE);
+        assert_eq!(m.streams[&key].probe_delay_ms, 2 * WIN_PROBE_INTERVAL_MS);
+        m.flush_all();
+        h.clock().advance_by_ms(MAX_UNACKED_STALL_MS);
+        m.on_wire_segment(peer_id, seg);
+        m.on_tick();
+        assert!(m.streams.contains_key(&key));
+        m.flush_all();
+        h.clock().advance_by_ms(MAX_UNACKED_STALL_MS);
+        m.on_tick();
+        assert!(!m.streams.contains_key(&key));
+        assert_eq!(
+            writer.flush().await.unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
         h.shutdown().await;
         task.await.unwrap();
     }
