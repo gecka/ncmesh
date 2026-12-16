@@ -7,7 +7,7 @@ Run from the repository root. Start with the affected path. Follow the
 
 | Change | Focused check | Evidence |
 | --- | --- | --- |
-| Reported behaviors and follow-ups | `./src/sim/run_isolated.sh --regressions-only` | Use `SIM_CASES` to select groups. Record which cases failed before the fix and rerun the same selection afterwards. |
+| Isolated regressions | `./src/sim/run_isolated.sh --regressions-only` | See the [simulator guide](README.md#behavior-regressions) for test selection. |
 | TCP reconnect, stream or observer | `cargo test --locked -p mesh-test --test reconnect -- --nocapture` | Same stream delivers queued bytes after clean and silent loss. Events agree with status on both peers. |
 | Relay selection or failover | `cargo test --locked -p mesh-relay --test relay_node` | Check direct UDP, relay-only behavior and path replacement. |
 | Go path selection | `go test -count=1 ./src/sim/go` | Traffic switches away from a lossy path. |
@@ -22,11 +22,6 @@ For Podman set `CONTAINER_ENGINE=podman`. Report any skipped shaping.
 
 ## Simulator changes
 
-- Keep the root Makefile entry at `make test-sim`. Add named tests to
-  [regressions.txt](scripts/regressions.txt) alongside the related case.
-  Check the selection with `./src/sim/run_isolated.sh --list` and run the
-  full suite after a focused pass. Report extra coverage separately from
-  failures reproduced on the baseline.
 - Use fresh host binaries, temporary state and internal networks. Publish no host
   ports. In the handover test only the mobile peer needs `NET_ADMIN`.
   Track resources created by this run. Leave any colliding lab untouched.

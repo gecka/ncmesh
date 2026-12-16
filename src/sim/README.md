@@ -51,15 +51,15 @@ or skipped test, or a case exceeding 45 seconds. It suppresses raw test logs.
 | `SIM_CASES` group | Issue | Behavior and variation |
 | --- | --- | --- |
 | `observers` | #7 | Fill the message and observer queues separately. Check command progress, close order and a second peer's data delivery. |
-| `discovery` | #8 | Test offline backoff, full pending capacity, unanswered registrations and probe deadlines. |
-| `enrollment` | #9 | Recover after invalid assembly and capacity pressure. Check invite reuse after a rejected attempt and a mixed relay path. |
-| `shutdown` | #10 | Drain through EOF, recover under loss and reordering, and continue a stream across a silent TCP failure. |
-| `flow-control` | #11 | Check SACK retries, busy queues, FIN, stalled windows and reversed equal ACKs in Rust and Go. |
-| `storage` | #12 | Start concurrent writers, preserve an invalid seed and check FFI layouts, hub growth and encoding limits. |
+| `discovery` | #8 | Check retries at capacity, relay additions, DNS changes, repeated challenges and expiry of unanswered registrations. |
+| `enrollment` | #9 | Retry after invalid assembly, full capacity and failed persistence. Verify that retry keeps the original invite, addresses and TCP connector. |
+| `shutdown` | #10 | Check EOF, interrupted writes, window recovery and a TCP handover with default and short keepalives. |
+| `flow-control` | #11 | Check retransmission and SACK accounting, control bursts, FIN and window ordering across sessions. |
+| `storage` | #12 | Check concurrent publication, Unix directory and file handling, shared directory permissions, FFI layouts, hub growth and encoding limits. |
 | `trunks` | #13 | Check authenticated reassembly, split charging and queue capacity, shared counters and bridge expiry. |
-| `rekey` | #14 | Check independent generations, duplicate rejection, sequence exhaustion, large gaps and endpoint replacement. |
-| `federation` | #15 | Check handshake quotas, key expiry, address scope, refresh fairness and maintenance with logging off. |
-| `workers` | #16 | Check accept retries, socket cancellation, idle shutdown, CLI exit under traffic and silent TCP recovery. |
+| `rekey` | #14 | Check generations, duplicate rejection, sequence exhaustion, restart on the same address and transport preference on both peers. |
+| `federation` | #15 | Check key expiry, relay rotation, direct neighbors on a full graph, new registrations during refresh and maintenance with logging off. |
+| `workers` | #16 | Check accept retries, connector cleanup, server cancellation, idle shutdown, CLI exit under traffic and silent TCP recovery. |
 
 `SIM_CASES` accepts a comma-separated selection of group names or issue numbers
 with `--list` and `--regressions-only`. The default is `all`. Each group runs
@@ -82,11 +82,17 @@ bindings, sanitizers and symbolic protocol properties separately.
    [regressions.txt](scripts/regressions.txt) with the issue number, group,
    test binary and exact test name, separated by whitespace. Put follow-ups
    next to the original case. A new group needs a unique name and issue number.
-2. Check the selection and run it against the original behavior with the
-   test in place. Record the revision and the cases that fail.
-3. Rerun the same selection after the fix, then run `make test-sim` for all
-   groups, library tests and handover. Cases passing on both revisions provide
-   related coverage. Only a failure followed by a pass demonstrates the fix.
+2. Record the current upstream `main` and PR revisions. In a separate checkout
+   of `main`, apply only the tests, their fixtures and the simulator runner.
+   Keep the production code from each revision. Use the same runtime image
+   and compare the output of `--list` before running both selections.
+3. Check each failure against the expected behavior. A build error, missing
+   test or different assertion cannot demonstrate a fix. Report any test
+   adaptations for earlier APIs and keep cases exclusive to one revision
+   separate from the comparison. If a fix already landed on `main`, use its
+   parent for a separate historical check.
+4. Run `make test-sim` on the PR for all groups, library tests and handover.
+   Cases passing on both revisions provide related coverage.
 
 For example, to review the observer and receive window groups together, run
 

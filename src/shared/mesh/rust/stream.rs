@@ -2430,13 +2430,6 @@ mod tests {
                 assert_eq!(stream.read_u8().await.unwrap(), seq as u8);
                 assert_eq!(m.streams[&key].peer_rwnd_segs, newer);
             }
-            let (generation, number) = m.streams[&key].window_order.unwrap();
-            segment.rwnd_segs = 3;
-            m.on_wire_segment(peer_id, segment.clone(), Some((generation + 1, 0)));
-            segment.rwnd_segs = 0;
-            m.on_wire_segment(peer_id, segment.clone(), Some((generation, number + 1)));
-            m.on_wire_segment(peer_id, segment, None);
-            assert_eq!(m.streams[&key].peer_rwnd_segs, 3);
         })
         .await
         .expect("timed out while checking equal ACKs");
@@ -2446,8 +2439,15 @@ mod tests {
         job.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn mux_commits_once_per_accepted_batch_and_keeps_eof_final() {
+    async fn connected_test_stream(
+        rwnd_segs: u32,
+    ) -> (
+        tempfile::TempDir,
+        tokio::task::JoinHandle<()>,
+        MuxWorker,
+        MeshStream,
+        WireSegment,
+    ) {
         let d = tempfile::tempdir().unwrap();
         let (h, events, task) = MeshService::start(MeshServiceConfig::new(
             d.path(),
@@ -2456,18 +2456,13 @@ mod tests {
         .await
         .unwrap();
         let mut m = MuxWorker::new(
-            h.clone(),
+            h,
             events,
             mpsc::channel(10).0,
             mpsc::channel(1).1,
             Arc::new(Notify::new()),
         );
         let peer_id = NodeId::ZERO;
-        let (resp, rx) = oneshot::channel();
-        m.on_command(MuxCommand::WaitPeerConnected { peer_id, resp });
-        drop(rx);
-        m.on_tick();
-        assert!(m.peer_waiters.is_empty());
         let (resp, mut rx) = oneshot::channel();
         m.on_command(MuxCommand::Connect {
             peer_id,
@@ -2482,22 +2477,155 @@ mod tests {
             seq: 0,
             ack_next: 1,
             sack_bits: 0,
-            rwnd_segs: 64,
+            rwnd_segs,
             payload: vec![],
         };
-        let mut orders = (0..).map(|number| (1, number));
-        m.on_wire_segment(peer_id, seg.clone(), orders.next());
-        let mut writer = rx.try_recv().unwrap().unwrap();
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        m.on_wire_segment(peer_id, seg.clone(), Some((1, 0)));
+        let writer = rx.try_recv().unwrap().unwrap();
+        seg.flags = FLAG_ACK;
+        seg.port = 0;
+        seg.seq = 1;
+        (d, task, m, writer, seg)
+    }
+
+    #[tokio::test]
+    async fn retired_session_cannot_replace_the_new_stream_window() {
+        let (_dir, task, mut m, writer, mut segment) = connected_test_stream(MAX_WINDOW_SEGS).await;
+        let key = (writer.peer_id, writer.stream_id);
+        let (generation, number) = m.streams[&key].window_order.unwrap();
+        segment.rwnd_segs = 3;
+        m.on_wire_segment(key.0, segment.clone(), Some((generation + 1, 0)));
+        segment.rwnd_segs = 0;
+        m.on_wire_segment(key.0, segment.clone(), Some((generation, number + 1)));
+        m.on_wire_segment(key.0, segment, None);
+        assert_eq!(m.streams[&key].peer_rwnd_segs, 3);
+        m.handle.shutdown().await;
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn zero_window_replies_cannot_pin_shutdown_or_a_dropped_stream() {
+        for cancel in [false, true] {
+            let (_dir, task, mut m, mut writer, reply) = connected_test_stream(0).await;
+            writer.write_all(&[1]).await.unwrap();
+            let peer_id = writer.peer_id;
+            let key = (peer_id, writer.stream_id);
+            {
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(Pin::new(&mut writer).poll_flush(&mut cx).is_pending());
+                assert!(Pin::new(&mut writer).poll_shutdown(&mut cx).is_pending());
+            }
+            let mut writer = Some(writer);
+            if cancel {
+                drop(writer.take());
+            }
+            m.flush_all();
+            m.handle.clock().advance_by_ms(WIN_PROBE_INTERVAL_MS);
+            m.on_tick();
+            for number in 1..=2 {
+                m.flush_all();
+                m.handle.clock().advance_by_ms(MAX_UNACKED_STALL_MS / 2);
+                m.on_wire_segment(peer_id, reply.clone(), Some((1, number)));
+                m.on_tick();
+                assert_eq!(m.streams.contains_key(&key), number == 1);
+            }
+            if let Some(mut writer) = writer {
+                assert_eq!(
+                    writer.shutdown().await.unwrap_err().kind(),
+                    io::ErrorKind::TimedOut
+                );
+            }
+            m.handle.shutdown().await;
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reopened_window_resumes_the_pending_write() {
+        let (_dir, task, mut m, mut writer, mut reply) = connected_test_stream(0).await;
+        let peer_id = writer.peer_id;
+        let key = (peer_id, writer.stream_id);
+        writer.write_all(&[1]).await.unwrap();
+        m.flush_all();
+        m.handle.clock().advance_by_ms(WIN_PROBE_INTERVAL_MS);
+        m.on_tick();
+        assert!(m.streams[&key].stalled_since.is_some());
+        m.flush_all();
+        m.handle.clock().advance_by_ms(MAX_UNACKED_STALL_MS / 2);
+        reply.rwnd_segs = 1;
+        m.on_wire_segment(peer_id, reply.clone(), Some((1, 1)));
+        assert!(m.streams[&key].stalled_since.is_none());
+        m.flush_all();
+        assert_eq!(m.streams[&key].tx_inflight[&1].payload, [1]);
+        reply.ack_next = 2;
+        m.on_wire_segment(peer_id, reply, Some((1, 2)));
+        writer.flush().await.unwrap();
+        m.handle.clock().advance_by_ms(MAX_UNACKED_STALL_MS);
+        m.on_tick();
+        assert!(m.streams.contains_key(&key));
+        m.handle.shutdown().await;
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_control_burst_leaves_room_for_pending_data() {
+        let (_dir, task, mut m, mut writer, _) = connected_test_stream(MAX_WINDOW_SEGS).await;
+        let key = (writer.peer_id, writer.stream_id);
+        writer.write_all(&[1]).await.unwrap();
+        for offset in 1..=MAX_BURST_PER_FLUSH {
+            m.queue_rst(key.0, key.1 + offset as u64);
+        }
+        m.flush_all();
+        assert!(!m.streams[&key].tx_inflight[&1].needs_send);
+        assert!(!m.immediate_ctrl.is_empty());
+        m.flush_all();
+        assert!(m.immediate_ctrl.is_empty());
+        m.handle.shutdown().await;
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn timeout_and_sack_share_one_congestion_reduction() {
+        let (_dir, task, mut m, mut writer, mut ack) = connected_test_stream(MAX_WINDOW_SEGS).await;
+        let key = (writer.peer_id, writer.stream_id);
         writer
             .write_all(&vec![1; MAX_SEG_PAYLOAD * 6])
             .await
             .unwrap();
         m.flush_all();
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        seg.flags = FLAG_ACK;
-        seg.port = 0;
-        seg.seq = 1;
+        let initial = m.streams[&key].cwnd_segs;
+        m.handle.clock().advance_by_ms(MAX_RTO_MS);
+        m.on_tick();
+        let reduced = m.streams[&key].cwnd_segs;
+        assert_eq!(reduced, initial / 2);
+        m.flush_all();
+        m.handle.clock().advance_by_ms(MAX_RTO_MS);
+        ack.sack_bits = 4;
+        m.on_wire_segment(key.0, ack, Some((1, 1)));
+        assert!(m.streams[&key].tx_inflight[&1].needs_send);
+        assert_eq!(m.streams[&key].cwnd_segs, reduced);
+        m.handle.shutdown().await;
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mux_commits_once_per_accepted_batch_and_keeps_eof_final() {
+        let (_dir, task, mut m, mut writer, mut seg) = connected_test_stream(MAX_WINDOW_SEGS).await;
+        let h = m.handle.clone();
+        let peer_id = writer.peer_id;
+        let key = (peer_id, writer.stream_id);
+        let (resp, rx) = oneshot::channel();
+        m.on_command(MuxCommand::WaitPeerConnected { peer_id, resp });
+        drop(rx);
+        m.on_tick();
+        assert!(m.peer_waiters.is_empty());
+        let mut orders = (1..).map(|number| (1, number));
+        writer
+            .write_all(&vec![1; MAX_SEG_PAYLOAD * 6])
+            .await
+            .unwrap();
+        m.flush_all();
+        h.clock().advance_by_ms(INITIAL_RTO_MS);
         seg.sack_bits = 4;
         for _ in 0..4 {
             m.on_wire_segment(peer_id, seg.clone(), orders.next());

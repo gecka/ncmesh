@@ -4420,6 +4420,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_joins_connectors_with_a_pending_lifecycle_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = relay.local_addr().unwrap();
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        cfg.tcp_relays.push(addr);
+        let (handle, events, mut service) = MeshService::prepare(cfg).await.unwrap();
+        let task = service.tcp_connectors[&addr].task.abort_handle();
+        let peer_id = handle.local_node_id();
+        for _ in 0..=events.max_capacity() {
+            service.emit_event(MeshEvent::PeerClosed { peer_id, reason: 0 });
+        }
+        assert!(service.pending_event.is_some());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (_socket, _) = relay.accept().await.unwrap();
+            let run = async {
+                service.run_loop().await;
+                assert!(task.is_finished(), "connector outlived service shutdown");
+            };
+            tokio::join!(run, handle.shutdown());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn idle_registration_retries_only_unanswered_relays_once() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
@@ -4463,36 +4489,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adding_a_relay_only_queries_the_new_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let first_addr = first.local_addr().unwrap();
+        let second_addr = second.local_addr().unwrap();
+        cfg.relays.push(first_addr);
+        cfg.peer_addresses.push(MeshAddress::new(NodeId([7; 48])));
+        let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
+        svc.maybe_refresh_discovery(0).await;
+        let original = *svc.pending_queries.keys().next().unwrap();
+        svc.known_relays.push(second_addr);
+        svc.send_relay_hellos(1).await;
+        svc.send_relay_hellos(2).await;
+        assert_eq!(svc.pending_queries.len(), 2);
+        assert!(svc.pending_queries.contains_key(&original));
+        assert!(
+            svc.pending_queries
+                .keys()
+                .any(|(ep, _)| ep.addr == second_addr)
+        );
+    }
+
+    #[tokio::test]
     async fn pending_capacity_does_not_spend_a_skipped_relays_retry() {
         let dir = tempfile::tempdir().unwrap();
         let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
         let addr = relay.local_addr().unwrap();
         cfg.relays.push(addr);
+        let target = NodeId([7; 48]);
+        cfg.peer_addresses.push(MeshAddress::new(target));
         let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
         let ep = RelayEndpointKey {
             addr,
             is_tcp: false,
         };
+        svc.maybe_refresh_discovery(0).await;
+        assert_eq!(svc.pending_queries.len(), 1);
+        svc.pending_queries.clear();
         for n in 0..MAX_PENDING_QUERIES {
             svc.pending_queries.insert(
                 (ep, (n as u128).to_be_bytes()),
                 PendingRelayQuery {
-                    target_peer_id: NodeId::ZERO,
+                    target_peer_id: target,
                     sent_at_ms: 0,
                     bound: false,
                 },
             );
         }
-        let pair = (ep, NodeId::ZERO);
-        svc.send_relay_hellos(100).await;
-        assert!(svc.discovery_retries[&pair].last_ms.is_none());
+        svc.maybe_refresh_discovery(400).await;
+        assert!(svc.pending_queries.values().all(|q| q.sent_at_ms == 0));
         svc.pending_queries.remove(&(ep, [0; 16]));
-        svc.send_relay_hellos(101).await;
-        assert_eq!(svc.discovery_retries[&pair].last_ms, Some(101));
+        svc.maybe_refresh_discovery(800).await;
         assert_eq!(svc.pending_queries.len(), MAX_PENDING_QUERIES);
+        assert!(svc.pending_queries.values().any(|q| q.sent_at_ms == 800));
         svc.known_relays.clear();
-        svc.send_relay_hellos(102).await;
+        svc.send_relay_hellos(801).await;
         assert!(svc.pending_queries.is_empty() && svc.discovery_retries.is_empty());
     }
 
@@ -4938,7 +4993,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_challenge_binds_once_and_idle_retry_survives_query_expiry() {
+    async fn failed_peer_save_restores_the_dial_and_reuses_its_connector() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp = relay.local_addr().unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let direct = socket.local_addr().unwrap();
+        let target = SigningSeed::generate().unwrap().public_key().unwrap();
+        let id = target.node_id();
+        let invite = InviteSecret::generate().unwrap();
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        cfg.peer_addresses.push(
+            MeshAddress::new(id)
+                .with_direct_addrs([direct])
+                .with_tcp_relays([tcp])
+                .with_invite(invite.clone()),
+        );
+        let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
+        let connector = svc.tcp_connectors[&tcp].task.id();
+        let path = svc.encode_path(direct, &[]).unwrap();
+        let destination = dir.path().join("peers").join(format!("{id}.pub"));
+        // A directory at the destination makes publication fail even as root.
+        std::fs::create_dir(&destination).unwrap();
+        let mut previous = None;
+        for attempt in 0..2 {
+            let nonce = svc.outbound_enrolls[&id].nonce;
+            assert_ne!(previous, Some(nonce));
+            previous = Some(nonce);
+            for part in 0..=1 {
+                let mut packet = [0; ENROLL_REPLY_SIZE];
+                enroll_reply_encode(
+                    part,
+                    &nonce,
+                    &id,
+                    &svc.hub.local_node_id(),
+                    &target,
+                    &mut packet,
+                )
+                .unwrap();
+                svc.handle_enroll_packet(&packet, &path, EnrollDatagramKind::Reply, 100)
+                    .await;
+            }
+            let idx = svc.peer_by_id[&id];
+            assert!(!svc.peers[idx].durable_committed);
+            let result = svc.commit_peer_if_provisional(idx, &path, 101).await;
+            if attempt == 0 {
+                assert!(result.is_err());
+                svc.remove_peer_slot(idx);
+                let retry = &svc.outbound_enrolls[&id];
+                assert_eq!(retry.direct_addrs, [direct]);
+                assert_eq!(retry.extra_tcp_relays, [tcp]);
+                assert!(retry.invite.as_ref().unwrap().as_bytes() == invite.as_bytes());
+                std::fs::remove_dir(&destination).unwrap();
+            } else {
+                result.unwrap();
+                assert!(svc.peers[idx].durable_committed);
+                assert!(svc.outbound_enrolls.is_empty());
+                assert!(destination.is_file());
+            }
+            assert_eq!(svc.tcp_connectors[&tcp].task.id(), connector);
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_relay_challenge_preserves_the_first_rtt() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
         let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -4962,6 +5080,19 @@ mod tests {
         svc.handle_relay_packet(addr, None, &buf[..n], RelayDatagramKind::Challenge)
             .await;
         assert_eq!(svc.relay_rtt_ms[&ep], first);
+    }
+
+    #[tokio::test]
+    async fn idle_retry_survives_query_expiry_and_stops_on_relay_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        cfg.relays.push(relay.local_addr().unwrap());
+        cfg.discovery_fast_interval = Duration::from_millis(QUERY_TTL_MS);
+        cfg.discovery_keepalive_interval = Duration::from_secs(30);
+        let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
+        svc.maybe_refresh_discovery(0).await;
+        let (ep, nonce) = *svc.pending_queries.keys().next().unwrap();
         svc.maybe_refresh_discovery(QUERY_TTL_MS).await;
         assert_eq!(svc.pending_queries.len(), 1);
         assert!(!svc.pending_queries.contains_key(&(ep, nonce)));

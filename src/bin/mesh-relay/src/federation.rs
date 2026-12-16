@@ -2943,23 +2943,62 @@ mod routing_tests {
         assert!(table.by_vcid.is_empty() && table.by_target.is_empty());
     }
 
+    fn test_relay() -> FederationEngine {
+        FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+            false,
+        )
+        .unwrap()
+    }
+
+    fn handshake(
+        client: &mut FederationEngine,
+        server: &mut FederationEngine,
+        ep: TrunkEndpoint,
+        now: u64,
+    ) -> bool {
+        client.start_handshake(ep, now);
+        for _ in 0..2 {
+            for pkt in client.drain_outbox() {
+                server.on_packet(ep, &pkt.payload, &[], now);
+            }
+            let replies = server.drain_outbox();
+            if replies.is_empty() {
+                return false;
+            }
+            for pkt in replies {
+                client.on_packet(ep, &pkt.payload, &[], now);
+            }
+        }
+        client.drain_outbox();
+        true
+    }
+
     #[test]
-    fn endpoint_replacement_and_fresh_udp_preference_agree_on_both_sides() {
-        let new = || {
-            FederationEngine::new(
-                SigningSeed::generate().unwrap(),
-                None,
-                None,
-                &[],
-                &[],
-                &[],
-                false,
-            )
-            .unwrap()
+    fn restart_on_same_endpoint_retires_the_previous_neighbor() {
+        let mut host = test_relay();
+        let mut old = test_relay();
+        let mut replacement = test_relay();
+        let udp = TrunkEndpoint {
+            addr: "127.0.0.1:42".parse().unwrap(),
+            is_tcp: false,
         };
-        let mut host = new();
-        let mut old = new();
-        let mut replacement = new();
+        assert!(handshake(&mut old, &mut host, udp, 1));
+        assert!(handshake(&mut replacement, &mut host, udp, 1_000));
+        assert!(!host.has_neighbor(&old.local_id));
+        host.on_tick(&[], Limits::neighbor_timeout_ms(false) + 2);
+        assert_eq!(host.neighbor_id(udp), Some(replacement.local_id));
+    }
+
+    #[test]
+    fn fresh_udp_survives_a_tcp_attempt_on_both_sides() {
+        let mut host = test_relay();
+        let mut peer = test_relay();
         let udp = TrunkEndpoint {
             addr: "127.0.0.1:42".parse().unwrap(),
             is_tcp: false,
@@ -2968,22 +3007,51 @@ mod routing_tests {
             is_tcp: true,
             ..udp
         };
-        let handshake = |client: &mut FederationEngine, server: &mut FederationEngine, ep, now| {
-            client.start_handshake(ep, now);
-            for _ in 0..2 {
-                for pkt in client.drain_outbox() {
-                    server.on_packet(ep, &pkt.payload, &[], now);
-                }
-                let replies = server.drain_outbox();
-                if replies.is_empty() {
-                    return false;
-                }
-                for pkt in replies {
-                    client.on_packet(ep, &pkt.payload, &[], now);
-                }
-            }
-            client.drain_outbox();
-            true
+        assert!(handshake(&mut peer, &mut host, udp, 1));
+        assert!(!handshake(&mut peer, &mut host, tcp, 100));
+        assert_eq!(host.neighbor_id(udp), Some(peer.local_id));
+        assert_eq!(peer.neighbor_id(udp), Some(host.local_id));
+        assert!(host.neighbor_id(tcp).is_none());
+        assert!(peer.neighbor_id(tcp).is_none());
+    }
+
+    #[test]
+    fn direct_neighbor_joins_a_full_graph_without_displacing_a_live_peer() {
+        let mut host = test_relay();
+        let mut first = test_relay();
+        let mut second = test_relay();
+        let a = TrunkEndpoint {
+            addr: "127.0.0.1:42".parse().unwrap(),
+            is_tcp: false,
+        };
+        let b = TrunkEndpoint {
+            addr: "127.0.0.1:43".parse().unwrap(),
+            ..a
+        };
+        assert!(handshake(&mut first, &mut host, a, 1));
+        while host.relay_pks.len() < MAX_GRAPH_RELAYS {
+            let pk = SigningSeed::generate().unwrap().public_key().unwrap();
+            assert!(host.register_relay_pk(pk.node_id(), pk));
+        }
+        assert!(handshake(&mut second, &mut host, b, 2));
+        assert_eq!(host.neighbor_id(a), Some(first.local_id));
+        assert_eq!(host.neighbor_id(b), Some(second.local_id));
+        assert_eq!(host.relay_pks.len(), MAX_GRAPH_RELAYS);
+        assert_eq!(host.short_to_full.len(), MAX_GRAPH_RELAYS);
+    }
+
+    #[test]
+    fn endpoint_replacement_and_fresh_udp_preference_agree_on_both_sides() {
+        let mut host = test_relay();
+        let mut old = test_relay();
+        let mut replacement = test_relay();
+        let udp = TrunkEndpoint {
+            addr: "127.0.0.1:42".parse().unwrap(),
+            is_tcp: false,
+        };
+        let tcp = TrunkEndpoint {
+            is_tcp: true,
+            ..udp
         };
         assert!(handshake(&mut old, &mut host, udp, 1));
         assert_eq!(host.neighbor_id(udp), Some(old.local_id));
@@ -3003,13 +3071,7 @@ mod routing_tests {
         assert_eq!(host.neighbor_id(tcp), Some(replacement.local_id));
         assert!(host.neighbor_id(udp).is_none());
 
-        // Reserve the graph for a direct connection even when all other
-        // slots contain indirect keys.
-        while host.relay_pks.len() < MAX_GRAPH_RELAYS {
-            let pk = SigningSeed::generate().unwrap().public_key().unwrap();
-            assert!(host.register_relay_pk(pk.node_id(), pk));
-        }
-        let mut direct = new();
+        let mut direct = test_relay();
         host.drain_outbox();
         let next = TrunkEndpoint {
             addr: "127.0.0.1:43".parse().unwrap(),
@@ -3023,9 +3085,6 @@ mod routing_tests {
         ));
         assert_eq!(host.neighbor_id(next), Some(direct.local_id));
         assert!(host.has_neighbor(&replacement.local_id));
-        assert_eq!(host.relay_pks.len(), MAX_GRAPH_RELAYS);
-        assert_eq!(host.short_to_full.len(), MAX_GRAPH_RELAYS);
-
         // Only the TCP path goes stale after three missed ping intervals.
         let deadline = Limits::neighbor_timeout_ms(false) + 3 + Limits::neighbor_timeout_ms(true);
         assert!(host.tick_and_retire_tcp(&[], deadline).is_empty());
@@ -3803,6 +3862,31 @@ mod routing_tests {
             assert_eq!(engine.query_replies_left, 0);
             assert_eq!(engine.local_presence_seq, before + 2);
         }
+    }
+
+    #[test]
+    fn a_new_registration_is_published_during_a_full_refresh() {
+        let mut engine = test_relay();
+        let ep = TrunkEndpoint {
+            addr: "127.0.0.1:42".parse().unwrap(),
+            is_tcp: false,
+        };
+        engine.directory.insert(
+            [2; 8],
+            RouteNextHop {
+                neighbor_ep: ep,
+                total_cost_ms: 1,
+                hops: 1,
+            },
+        );
+        let clients = (1..=100)
+            .map(|i| (NodeId([i; 48]), u16::from(i), None))
+            .collect::<Vec<_>>();
+        engine.on_tick(&clients, 100);
+        assert_eq!(engine.local_presence_seq, Limits::presence_batch() as u64);
+        let fresh = (NodeId([222; 48]), 222);
+        engine.publish_local_client_presence(fresh.0, fresh.1, None, 101);
+        assert!(engine.local_published_at.contains_key(&fresh));
     }
 
     #[test]

@@ -1784,6 +1784,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn removing_a_tcp_seed_joins_its_connector_before_returning() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut server = RelayServer::bind(RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            peer_tcp_relays: vec![addr],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        server.on_federation_tick().await;
+        let (mut client, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let task = server.outbound_tcp_trunks[&addr].task.abort_handle();
+        assert!(!task.is_finished());
+        server.config.peer_tcp_relays.clear();
+        server.refresh_seeds().await;
+        assert!(!server.outbound_tcp_trunks.contains_key(&addr));
+        assert!(task.is_finished());
+        // A hello may already have reached the socket before removal.
+        timeout(Duration::from_secs(2), async {
+            let mut buf = [0; UDP_CAP];
+            while client.read(&mut buf).await.unwrap() != 0 {}
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_server_releases_its_listener_and_clients() {
+        let server = RelayServer::bind(RelayConfig {
+            listen_addrs: Vec::new(),
+            tcp_listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let addr = server.tcp_local_addrs()[0];
+        let stats = server.stats();
+        let task = tokio::spawn(server.run(std::future::pending()));
+        timeout(Duration::from_secs(2), async {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            while stats.active_tcp_conns.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
+            let _reopened = TcpListener::bind(addr).await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn relay_shutdown_joins_idle_clients() {
         let server = RelayServer::bind(RelayConfig {
             listen_addrs: Vec::new(),

@@ -916,17 +916,49 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn reject_fifo_seed_and_symlinked_private_directory() {
-        use std::os::unix::ffi::OsStrExt;
+    fn reject_symlinked_private_directory() {
         let dir = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(other.path(), &link).unwrap();
         assert!(DurableStore::open(&link).is_err());
+        assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_fifo_seed() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
         let store = DurableStore::open(dir.path()).unwrap();
         let path = std::ffi::CString::new(store.seed_path().as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
         assert!(store.load_or_generate_identity().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seed_publication_preserves_the_winner_and_shared_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o750)).unwrap();
+        let store = DurableStore::open_with_seed_dir(dir.path().join("state"), &shared).unwrap();
+        let path = store.seed_path();
+        let winner = [1; 32];
+        let result = write_staged(&path, &[2; 32], true, |tmp| {
+            assert_eq!(fs::metadata(tmp)?.permissions().mode() & 0o777, 0o600);
+            write_root_seed(&path, &winner)?;
+            publish_seed(tmp, &path)
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert!(fs::read(&path).unwrap() == winner);
+        assert_eq!(fs::read_dir(&shared).unwrap().count(), 1);
+        assert_eq!(
+            fs::metadata(&shared).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
     }
 
     #[cfg(unix)]

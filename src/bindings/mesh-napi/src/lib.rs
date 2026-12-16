@@ -230,6 +230,20 @@ struct TunnelInfoOut {
 }
 
 impl TunnelEntry {
+    fn live(tunnels: &mut HashMap<NodeId, Self>, target: NodeId) -> Option<&mut Self> {
+        use std::collections::hash_map::Entry;
+        let Entry::Occupied(entry) = tunnels.entry(target) else {
+            return None;
+        };
+        if entry.get().tasks.iter().any(JoinHandle::is_finished) {
+            for task in entry.remove().tasks {
+                task.abort();
+            }
+            return None;
+        }
+        Some(entry.into_mut())
+    }
+
     fn to_out(&self) -> TunnelInfoOut {
         let web_str = self.web_listen_addr.to_string();
         TunnelInfoOut {
@@ -644,16 +658,7 @@ unsafe extern "C" fn napi_open_tunnel_json(env: napi_env, info: napi_callback_in
 
             {
                 let mut guard = ctx.tunnels.lock().unwrap();
-                if guard
-                    .get(&target_id)
-                    .is_some_and(|entry| entry.tasks.iter().any(JoinHandle::is_finished))
-                    && let Some(entry) = guard.remove(&target_id)
-                {
-                    for task in entry.tasks {
-                        task.abort();
-                    }
-                }
-                if let Some(existing) = guard.get_mut(&target_id)
+                if let Some(existing) = TunnelEntry::live(&mut guard, target_id)
                     && (!args.open_normfs || existing.normfs_listen_addr.is_some())
                 {
                     existing.label = label;
@@ -1075,4 +1080,42 @@ pub unsafe extern "C" fn napi_register_module_v1(env: napi_env, exports: napi_va
         }
     }
     exports
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_finished_listener_invalidates_the_pair_and_stops_its_sibling() {
+        let id = NodeId::ZERO;
+        let (mut stop, closed) = oneshot::channel::<()>();
+        let sibling = tokio::spawn(async move {
+            let _ = closed.await;
+        });
+        let (finish, finished) = oneshot::channel::<()>();
+        let listener = tokio::spawn(async move {
+            let _ = finished.await;
+        });
+        let mut tunnels = HashMap::from([(
+            id,
+            TunnelEntry {
+                tunnel_id: 1,
+                node_id: id,
+                label: String::new(),
+                clean_uri: String::new(),
+                web_listen_addr: "127.0.0.1:1".parse().unwrap(),
+                normfs_listen_addr: Some("127.0.0.1:2".parse().unwrap()),
+                tasks: vec![listener, sibling],
+            },
+        )]);
+        let entry = TunnelEntry::live(&mut tunnels, id).unwrap();
+        finish.send(()).unwrap();
+        (&mut entry.tasks[0]).await.unwrap();
+        assert!(TunnelEntry::live(&mut tunnels, id).is_none());
+        assert!(tunnels.is_empty());
+        tokio::time::timeout(Duration::from_secs(2), stop.closed())
+            .await
+            .unwrap();
+    }
 }
