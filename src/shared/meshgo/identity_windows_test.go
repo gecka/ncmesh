@@ -1,6 +1,7 @@
 package ncmesh
 
 import (
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,24 @@ import (
 )
 
 func TestWindowsStorePermissions(t *testing.T) {
+	t.Run("DirectoryRepair", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "state")
+		child := filepath.Join(root, "shared")
+		if err := os.MkdirAll(child, 0700); err != nil {
+			t.Fatal(err)
+		}
+		before := directoryACL(t, child)
+		compareDirectoryACL(t, "repeat read", before, directoryACL(t, child))
+		if err := ensureDir(root, ownedDir); err != nil {
+			t.Fatal(err)
+		}
+		after := directoryACL(t, child)
+		compareDirectoryACL(t, "parent repair", before, after)
+		if err := ensureDir(child, externalDir); err != nil {
+			t.Fatal(err)
+		}
+		compareDirectoryACL(t, "external open", after, directoryACL(t, child))
+	})
 	for _, peer := range []string{"Go", "Rust"} {
 		t.Run(peer, func(t *testing.T) {
 			node := os.Getenv("NCMESH_NODE")
@@ -68,11 +87,7 @@ func TestWindowsStorePermissions(t *testing.T) {
 					t.Fatal(err)
 				}
 				checkPrivateStore(t, root, shared)
-				after := directoryACL(t, shared)
-				if before != after {
-					t.Fatalf("nested seed directory changed: named=%t handle=%t control=%x->%x entries=%d->%d",
-						before.named != after.named, before.handle != after.handle, before.control, after.control, before.entries, after.entries)
-				}
+				compareDirectoryACL(t, "upgrade", before, directoryACL(t, shared))
 			})
 			t.Run("RepairOnReopen", func(t *testing.T) {
 				root := filepath.Join(t.TempDir(), "state")
@@ -129,12 +144,12 @@ func TestWindowsStorePermissions(t *testing.T) {
 	}
 }
 
-// Compare the ACL through both APIs. Compare every ACE byte in order, including
+// Compare file and kernel views of the same ACL. Compare every ACE byte in order, including
 // the mask, inheritance flags and SID. Never log the descriptors or SIDs.
 type aclSnapshot struct {
-	named, handle string
-	control       windows.SECURITY_DESCRIPTOR_CONTROL
-	entries       uint16
+	named, handle, kernel string
+	control               windows.SECURITY_DESCRIPTOR_CONTROL
+	entries               uint16
 }
 
 func directoryACL(t *testing.T, path string) aclSnapshot {
@@ -156,7 +171,38 @@ func directoryACL(t *testing.T, path string) aclSnapshot {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return aclSnapshot{aclEntries(t, storeDACL(t, path)), aclEntries(t, sd), control, acl.AceCount}
+	kernel, err := windows.GetSecurityInfo(windows.Handle(f.Fd()), windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return aclSnapshot{aclEntries(t, storeDACL(t, path)), aclEntries(t, sd), aclEntries(t, kernel), control, acl.AceCount}
+}
+
+func compareDirectoryACL(t *testing.T, step string, before, after aclSnapshot) {
+	t.Helper()
+	if before == after {
+		return
+	}
+	t.Errorf("%s changed directory ACL: named=%t handle=%t kernel=%t control=%x->%x entries=%d->%d",
+		step, before.named != after.named, before.handle != after.handle, before.kernel != after.kernel,
+		before.control, after.control, before.entries, after.entries)
+	for _, view := range []struct{ name, a, b string }{
+		{"file", before.handle, after.handle}, {"kernel", before.kernel, after.kernel},
+	} {
+		a, b := view.a, view.b
+		for i := 0; len(a) >= 8 && len(b) >= 8; i++ {
+			na, nb := int(binary.LittleEndian.Uint16([]byte(a[2:4]))), int(binary.LittleEndian.Uint16([]byte(b[2:4])))
+			if na < 8 || nb < 8 || na > len(a) || nb > len(b) {
+				t.Fatal("invalid ACE size")
+			}
+			if a[:na] != b[:nb] {
+				t.Logf("%s entry %d type=%d->%d flags=%x->%x mask=%x->%x bodyChanged=%t",
+					view.name, i, a[0], b[0], a[1], b[1], a[4:8], b[4:8], a[8:na] != b[8:nb])
+			}
+			a, b = a[na:], b[nb:]
+		}
+	}
+
 }
 
 func aclEntries(t *testing.T, sd *windows.SECURITY_DESCRIPTOR) string {
