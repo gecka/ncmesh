@@ -42,6 +42,7 @@ func (t Timers) tcpReadTimeout() time.Duration {
 	return min(t.DiscoveryKeepaliveInterval, 42*time.Second) + 3*time.Second
 }
 
+func (Timers) udpRetryDelay() time.Duration          { return 100 * time.Millisecond }
 func (Timers) queryTTL() time.Duration               { return 5 * time.Second }
 func (Timers) pendingQueries() int                   { return 512 }
 func (Timers) streamStallTimeout() time.Duration     { return 30 * time.Second }

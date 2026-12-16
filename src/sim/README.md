@@ -59,7 +59,7 @@ or skipped test, or a case exceeding 45 seconds. It suppresses raw test logs.
 | `trunks` | #13 | Check authenticated reassembly, exact charges for both frames, sequence continuity after rejection, queue capacity and bridge expiry. |
 | `rekey` | #14 | Check the signed relay ID and path cookie, independent replay windows, sequence exhaustion, restart and transport preference. |
 | `federation` | #15 | Check key expiry, relay rotation, direct neighbors on a full graph, new registrations during refresh and maintenance with logging off. |
-| `workers` | #16 | Check accept retries, connector cleanup, server cancellation, idle shutdown, CLI exit under traffic and silent TCP recovery. |
+| `workers` | #16 | Check UDP read backoff, accept retries, connector cleanup, server cancellation, idle shutdown, CLI exit under traffic and silent TCP recovery. |
 
 `SIM_CASES` accepts a comma-separated selection of group names or issue numbers
 with `--list` and `--regressions-only`. The default is `all`. Each group runs

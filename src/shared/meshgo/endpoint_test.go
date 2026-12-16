@@ -7,10 +7,12 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -258,4 +260,35 @@ func TestIPv6(t *testing.T) {
 	a := testPeer(t, Config{Listen: "[::1]:0"})
 	b := testPeer(t, Config{Listen: "[::1]:0"})
 	roundTrip(t, a, b, 1, b.LocalAddr().String())
+}
+
+func TestUDPReadErrorBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		e := &Endpoint{ctx: ctx}
+		start := time.Now()
+		calls := 0
+		e.receiveUDP(func([]byte) (int, netip.AddrPort, error) {
+			if time.Since(start) != time.Duration(calls)*e.timers.udpRetryDelay() {
+				t.Fatal("immediate or delayed retry")
+			}
+			calls++
+			if calls == 3 {
+				cancel()
+			}
+			return 0, netip.AddrPort{}, errors.New("temporary read failure")
+		})
+		if calls != 3 || time.Since(start) != 2*e.timers.udpRetryDelay() {
+			t.Fatal("cancel did not interrupt retry")
+		}
+		e.ctx = context.Background()
+		e.receiveUDP(func([]byte) (int, netip.AddrPort, error) {
+			calls++
+			if calls > 4 {
+				t.Fatal("retried a closed socket")
+			}
+			return 0, netip.AddrPort{}, net.ErrClosed
+		})
+	})
 }

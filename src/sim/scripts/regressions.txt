@@ -85,6 +85,7 @@
 15 federation mesh_relay federation::routing_tests::direct_neighbor_joins_a_full_graph_without_displacing_a_live_peer
 15 federation mesh_relay federation::routing_tests::a_new_registration_is_published_during_a_full_refresh
 
+16 workers meshgo-tests TestUDPReadErrorBackoff
 16 workers ncmesh stream::tests::accept_backoff_is_bounded_and_fatal_errors_propagate
 16 workers mesh_relay tests::writer_error_closes_reader_and_releases_permits
 16 workers mesh_relay tests::connector_abort_drops_the_reader

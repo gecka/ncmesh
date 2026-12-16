@@ -383,14 +383,23 @@ func (e *Endpoint) dialPort(ctx context.Context, id ID, port uint16) (net.Conn, 
 }
 
 func (e *Endpoint) receive() {
+	e.receiveUDP(e.socket.ReadFromUDPAddrPort)
+}
+
+func (e *Endpoint) receiveUDP(read func([]byte) (int, netip.AddrPort, error)) {
 	for {
 		var b [mtu + 1]byte
-		n, addr, err := e.socket.ReadFromUDPAddrPort(b[:])
+		n, addr, err := read(b[:])
 		if err != nil {
-			if e.ctx.Err() != nil {
+			if errors.Is(err, net.ErrClosed) {
 				return
 			}
-			continue
+			select {
+			case <-e.ctx.Done():
+				return
+			case <-time.After(e.timers.udpRetryDelay()):
+				continue
+			}
 		}
 		if n == 0 || n > mtu {
 			continue
