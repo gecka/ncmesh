@@ -15,6 +15,20 @@
 
 #include "mesh/crypto.h"
 #include "mesh/mesh.h"
+#define MESH_FFI_LAYOUT
+#include "../src/control.h"
+
+/* Enum signedness is implementation-defined. Both valid statuses have
+   the same representation with either signedness. */
+_Static_assert(sizeof(mesh_status) == sizeof(int32_t) &&
+               _Alignof(mesh_status) == _Alignof(int32_t) &&
+               MESH_OK == 0 && MESH_REJECT == 1, "mesh_status ABI");
+
+size_t mesh_ffi_control_layout(size_t index)
+{
+    return index < sizeof mesh_control_layout / sizeof *mesh_control_layout
+        ? mesh_control_layout[index] : SIZE_MAX;
+}
 
 /* The scoring API consists only of fixed-width values. Check the exact
    signatures used by rust/sys.rs without adding layout-dependent state. */
@@ -28,6 +42,13 @@ _Static_assert(_Generic(&mesh_path_wins, uint8_t (*)(uint32_t, uint32_t): 1, def
 _Static_assert(_Generic(&mesh_relay_peers_nonce,
                         mesh_status (*)(const uint8_t *, uint32_t, uint8_t *): 1, default: 0),
                "Peers nonce ABI");
+
+_Static_assert(_Generic(&mesh_rate_bucket_init,
+                        void (*)(mesh_rate_bucket *, uint32_t, uint32_t, uint64_t): 1, default: 0),
+               "rate bucket initialization ABI");
+_Static_assert(_Generic(&mesh_rate_bucket_take,
+                        mesh_status (*)(mesh_rate_bucket *, uint32_t, uint64_t): 1, default: 0),
+               "rate bucket charge ABI");
 
 size_t mesh_ffi_sizeof_path(void) { return sizeof(mesh_path); }
 size_t mesh_ffi_alignof_path(void) { return _Alignof(mesh_path); }

@@ -433,6 +433,8 @@ pub struct mesh_relay {
 }
 
 unsafe extern "C" {
+    #[cfg(test)]
+    pub fn mesh_ffi_control_layout(index: usize) -> usize;
     pub fn mesh_crypto_wipe(p: *mut u8, n: u32);
     pub fn mesh_crypto_equal(a: *const u8, b: *const u8, n: u32) -> i32;
     pub fn mesh_crypto_random(out: *mut u8, n: u32) -> mesh_status;
@@ -777,6 +779,8 @@ unsafe extern "C" {
         now: u64,
     ) -> mesh_status;
 
+    pub fn mesh_rate_bucket_init(b: *mut mesh_rate_bucket, capacity: u32, refill: u32, now: u64);
+    pub fn mesh_rate_bucket_take(b: *mut mesh_rate_bucket, cost: u32, now: u64) -> mesh_status;
     pub fn mesh_relay_charge_path(
         r: *mut mesh_relay,
         slots: *mut mesh_relay_slot,

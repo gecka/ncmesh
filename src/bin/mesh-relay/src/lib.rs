@@ -270,6 +270,7 @@ pub struct RelayServer {
     live_clients: Vec<(NodeId, u16, Option<SocketAddr>)>,
     state: RelayState,
     federation: FederationEngine,
+    trunk_budgets: HashMap<NodeId, ncmesh::TrunkBudget>,
     bridges: BridgeTable,
     pending_bind_lookups: Vec<PendingBindLookup>,
     clock: Arc<MonotonicClock>,
@@ -643,6 +644,7 @@ impl RelayServer {
             live_clients: Vec::new(),
             state,
             federation,
+            trunk_budgets: HashMap::new(),
             bridges: BridgeTable::new(),
             pending_bind_lookups: Vec::new(),
             clock,
@@ -737,18 +739,6 @@ impl RelayServer {
             .insert(canon, OutboundTcpTrunk { tx, task });
     }
 
-    async fn send_trunk_data(&mut self, dst: TrunkEndpoint, payload: &[u8]) -> bool {
-        let Some(frames) = self.federation.wrap_trunk(dst, payload) else {
-            return false;
-        };
-        for frame in frames {
-            if !self.send_trunk_bytes(frame.dst, &frame.payload).await {
-                return false;
-            }
-        }
-        true
-    }
-
     async fn send_trunk_bytes(&mut self, dst: TrunkEndpoint, payload: &[u8]) -> bool {
         let dst_canon = canonicalize_socket_addr(dst.addr);
         if dst.is_tcp {
@@ -764,6 +754,9 @@ impl RelayServer {
             {
                 let boxed: Box<[u8]> = payload.into();
                 return client.tx.try_send(boxed).is_ok();
+            }
+            if !self.federation.wants_tcp(dst_canon) {
+                return false;
             }
             self.ensure_outbound_tcp_connector(dst_canon);
             if let Some(out_conn) = self.outbound_tcp_trunks.get(&dst_canon) {
@@ -946,14 +939,14 @@ impl RelayServer {
             is_tcp: true,
         };
         if is_federation_packet(datagram) {
-            if let Some(packet) =
-                self.federation
-                    .on_packet(trunk_ep, datagram, &self.live_clients, now)
-            {
-                self.handle_trunk_forward(trunk_ep, &packet, tx_buf, now)
-                    .await;
-            }
+            self.federation
+                .on_packet(trunk_ep, datagram, &self.live_clients, now);
             self.flush_federation_io(now).await;
+            return;
+        }
+        if RelayDatagramKind::classify(datagram) == Some(RelayDatagramKind::TrunkForward) {
+            self.handle_trunk_forward(trunk_ep, datagram, tx_buf, now)
+                .await;
             return;
         }
         self.stats.rejected.fetch_add(1, Ordering::Relaxed);
@@ -979,6 +972,14 @@ impl RelayServer {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);
             return;
         };
+        let budget = self
+            .trunk_budgets
+            .entry(neighbor)
+            .or_insert_with(|| self.state.trunk_budget(now));
+        if !self.state.charge_trunk(budget, datagram.len() as u32, now) {
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let dst_short = hdr.dst_relay;
         if dst_short != self.federation.local_short_id() {
             // Zero-per-flow-state intermediate transit relay step (`hop_ttl >= 2` proved in C11).
@@ -999,7 +1000,7 @@ impl RelayServer {
                 return;
             }
             if self
-                .send_trunk_data(route.neighbor_ep, &tx_buf[..wlen])
+                .send_trunk_bytes(route.neighbor_ep, &tx_buf[..wlen])
                 .await
             {
                 self.record_sent_stat(Some(RelayDatagramKind::TrunkForward));
@@ -1073,22 +1074,18 @@ impl RelayServer {
 
         // 1. Inter-relay federation control plane (neighbor auth, LSAs, HRW presence).
         if is_federation_packet(datagram) {
-            if let Some(packet) =
-                self.federation
-                    .on_packet(trunk_ep, datagram, &self.live_clients, now)
-            {
-                self.handle_trunk_forward(trunk_ep, &packet, tx_buf, now)
-                    .await;
-            }
+            self.federation
+                .on_packet(trunk_ep, datagram, &self.live_clients, now);
             self.flush_federation_io(now).await;
             return;
         }
 
         let in_kind = RelayDatagramKind::classify(datagram);
 
-        // A Trunk is only valid inside an authenticated neighbor envelope.
+        // 2. Inter-relay TRUNK_FORWARD data plane (authenticated neighbors only).
         if in_kind == Some(RelayDatagramKind::TrunkForward) {
-            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            self.handle_trunk_forward(trunk_ep, datagram, tx_buf, now)
+                .await;
             return;
         }
 
@@ -1145,7 +1142,7 @@ impl RelayServer {
             }
             .report(None, tx_buf, wlen);
             if self
-                .send_trunk_data(route.neighbor_ep, &tx_buf[..wlen])
+                .send_trunk_bytes(route.neighbor_ep, &tx_buf[..wlen])
                 .await
             {
                 self.record_sent_stat(Some(RelayDatagramKind::TrunkForward));
@@ -1262,12 +1259,24 @@ impl RelayServer {
     async fn on_federation_tick(&mut self) {
         let now = self.now_ms();
         self.bridges.prune(now);
-        let live = self.collect_live_local_clients(now);
-        self.live_clients = live;
+        self.live_clients = if self.federation.active_neighbor_count() == 0 {
+            Vec::new()
+        } else {
+            self.collect_live_local_clients(now)
+        };
         self.live_clients
             .sort_unstable_by_key(|(id, slot, _)| (id.0, *slot));
         self.federation.on_tick(&self.live_clients, now);
+        self.trunk_budgets
+            .retain(|id, _| self.federation.has_neighbor(id));
         self.flush_federation_io(now).await;
+        self.outbound_tcp_trunks.retain(|addr, conn| {
+            if self.federation.wants_tcp(*addr) {
+                return true;
+            }
+            conn.task.abort();
+            false
+        });
     }
 
     fn log_periodic_stats(&self) {
@@ -1354,13 +1363,7 @@ impl RelayServer {
             let sock = Arc::clone(&self.sockets[0].socket);
             let mut rx_buf = [0u8; UDP_CAP + 1];
             loop {
-                let has_fed_activity = !self.config.peer_hosts.is_empty()
-                    || !self.config.peer_relays.is_empty()
-                    || self.federation.active_neighbor_count() > 0
-                    || !self.pending_bind_lookups.is_empty()
-                    || !self.outbound_tcp_trunks.is_empty();
                 tokio::select! {
-                    biased;
                     _ = &mut shutdown => {
                         break;
                     }
@@ -1389,7 +1392,7 @@ impl RelayServer {
                     changed = self.dns.refresh() => {
                         if changed { self.refresh_seeds().await; }
                     }
-                    _ = fed_ticker.tick(), if has_fed_activity => {
+                    _ = fed_ticker.tick() => {
                         self.on_federation_tick().await;
                     }
                     _ = stats_ticker.tick(), if stats_enabled => {
@@ -1481,7 +1484,6 @@ impl RelayServer {
 
             loop {
                 tokio::select! {
-                    biased;
                     _ = &mut shutdown => {
                         break;
                     }

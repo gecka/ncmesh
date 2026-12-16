@@ -27,12 +27,6 @@ const INNER_LSA_CHUNK: u8 = pb::CONTROL_LINK_STATE as u8;
 const INNER_PRESENCE_CHUNK: u8 = pb::CONTROL_PRESENCE as u8;
 const INNER_ROUTE_QUERY: u8 = pb::CONTROL_QUERY as u8;
 
-// Reserve space for both nested protobuf headers and the 32-byte MAC.
-const TRUNK_BODY: usize = 1120;
-const INNER_TRUNK: u8 = pb::CONTROL_TRUNK as u8;
-const INNER_HEAD: u8 = pb::CONTROL_TRUNK_HEAD as u8;
-const INNER_TAIL: u8 = pb::CONTROL_TRUNK_TAIL as u8;
-
 const AUTH_CHUNKS: usize = 7;
 const AUTH_CHUNK_CAP: usize = 980;
 const PK_CHUNKS: usize = 2;
@@ -263,34 +257,9 @@ struct ReceiveKey {
     key: Secret<32>,
     highest_rx_seq: u64,
     rx_window_mask: u64,
-    // At most one replay window of unmatched authenticated pieces per key.
-    partial: HashMap<u64, Vec<u8>>,
 }
 
 impl ReceiveKey {
-    fn trunk(&mut self, kind: u8, seq: u64, body: &[u8]) -> Option<Vec<u8>> {
-        let start = match kind {
-            INNER_TRUNK if (1..=TRUNK_BODY).contains(&body.len()) => return Some(body.to_vec()),
-            INNER_HEAD if body.len() == TRUNK_BODY => seq,
-            INNER_TAIL if seq > 1 && (1..=UDP_CAP - TRUNK_BODY).contains(&body.len()) => seq - 1,
-            _ => return None,
-        };
-        // A second head or second tail has the same sequence and was
-        // rejected by accept_seq. Pieces cannot cross receive generations.
-        self.partial
-            .retain(|first, _| self.highest_rx_seq.saturating_sub(*first) <= 64);
-        if let Some(mut other) = self.partial.remove(&start) {
-            if kind == INNER_HEAD {
-                return Some([body, &other].concat());
-            }
-            other.extend_from_slice(body);
-            Some(other)
-        } else {
-            self.partial.insert(start, body.to_vec());
-            None
-        }
-    }
-
     fn authenticates(&self, message: &[u8], tag: &[u8]) -> bool {
         constant_time_eq(&hmac_sha384(&self.key.0, message)[..32], tag)
     }
@@ -489,30 +458,27 @@ impl BridgeTable {
     where
         F: Fn(&CircuitId) -> bool,
     {
-        self.prune(now_ms);
         let fallback_direct =
             direct_addr.unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1));
         let key = (remote_relay, remote_slot);
         if let Some(&existing_vcid) = self.by_target.get(&key)
             && let Some(entry) = self.by_vcid.get_mut(&existing_vcid)
         {
-            entry.expires_ms = now_ms.saturating_add(BRIDGE_TTL_MS);
-            if direct_addr.is_some() {
-                entry.direct_addr = fallback_direct;
+            if now_ms < entry.expires_ms {
+                entry.expires_ms = now_ms.saturating_add(BRIDGE_TTL_MS);
+                if let Some(addr) = direct_addr {
+                    entry.direct_addr = addr;
+                }
+                return Some(*entry);
             }
-            return Some(*entry);
+            self.by_vcid.remove(&existing_vcid);
+            self.by_target.remove(&key);
         }
 
-        if self.by_vcid.len() >= MAX_BRIDGES
-            && let Some(oldest_vcid) = self
-                .by_vcid
-                .iter()
-                .min_by_key(|(_, v)| v.expires_ms)
-                .map(|(k, _)| *k)
-            && let Some(removed) = self.by_vcid.remove(&oldest_vcid)
-        {
-            self.by_target
-                .remove(&(removed.remote_relay, removed.remote_slot));
+        // The maintenance tick collects other expired entries. Don't let
+        // new targets evict live return paths or force a scan at capacity.
+        if self.by_vcid.len() >= MAX_BRIDGES {
+            return None;
         }
 
         let mut raw = [0u8; 16];
@@ -546,6 +512,7 @@ struct DiscoveredRelayTarget {
     is_static: bool,
     udp_failures: u32,
     last_dial_ms: u64,
+    failed_dials: u8,
 }
 
 pub struct PendingBindLookup {
@@ -678,6 +645,7 @@ impl FederationEngine {
                     is_static: true,
                     udp_failures: 0,
                     last_dial_ms: 0,
+                    failed_dials: 0,
                 });
                 if is_tcp {
                     t.tcp_addr = Some(addr);
@@ -759,6 +727,10 @@ impl FederationEngine {
         self.neighbor_id(ep).is_some()
     }
 
+    pub(crate) fn has_neighbor(&self, id: &NodeId) -> bool {
+        self.neighbors.contains_key(id)
+    }
+
     pub(crate) fn neighbor_id(&self, ep: TrunkEndpoint) -> Option<NodeId> {
         let canon = TrunkEndpoint {
             addr: canonicalize_socket_addr(ep.addr),
@@ -792,6 +764,10 @@ impl FederationEngine {
 
     pub fn drain_outbox(&mut self) -> Vec<OutboundTrunkPacket> {
         std::mem::take(&mut self.outbox)
+    }
+
+    pub(crate) fn wants_tcp(&self, addr: SocketAddr) -> bool {
+        self.targets.values().any(|t| t.tcp_addr == Some(addr))
     }
 
     pub fn drain_needed_tcp_connectors(&mut self) -> Vec<SocketAddr> {
@@ -994,9 +970,21 @@ impl FederationEngine {
                     is_tcp: true,
                 })
             });
-            if connected
-                || (last_dial != 0 && now_ms.saturating_sub(last_dial) < DIAL_RETRY_INTERVAL_MS)
-            {
+            if connected {
+                self.targets.get_mut(&key).unwrap().failed_dials = 0;
+                continue;
+            }
+            if last_dial != 0 && now_ms.saturating_sub(last_dial) < DIAL_RETRY_INTERVAL_MS {
+                continue;
+            }
+            let target = &self.targets[&key];
+            if !target.is_static && target.failed_dials >= 8 {
+                self.targets.remove(&key);
+                for (is_tcp, addr) in [(false, udp_opt), (true, tcp_opt)] {
+                    if let Some(addr) = addr {
+                        self.outbound_hs.remove(&TrunkEndpoint { addr, is_tcp });
+                    }
+                }
                 continue;
             }
             let prefer_tcp = udp_opt.is_none() || (tcp_opt.is_some() && udp_fails >= 2);
@@ -1014,6 +1002,7 @@ impl FederationEngine {
             if let Some(ep) = chosen {
                 if let Some(t) = self.targets.get_mut(&key) {
                     t.last_dial_ms = now_ms;
+                    t.failed_dials = t.failed_dials.saturating_add(1);
                     if !ep.is_tcp {
                         t.udp_failures = t.udp_failures.saturating_add(1);
                     } else if !self.newly_needed_tcp_peers.contains(&ep.addr) {
@@ -1182,9 +1171,9 @@ impl FederationEngine {
         datagram: &[u8],
         live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
         now_ms: u64,
-    ) -> Option<Vec<u8>> {
+    ) {
         if !is_federation_packet(datagram) {
-            return None;
+            return;
         }
         let ep = TrunkEndpoint {
             addr: canonicalize_socket_addr(ep.addr),
@@ -1199,12 +1188,9 @@ impl FederationEngine {
             pb::PACKET_AUTH_REPLY => {
                 self.on_auth_resp_chunk(ep, datagram, live_local_clients, now_ms)
             }
-            pb::PACKET_AUTHENTICATED => {
-                return self.on_mac_frame(ep, datagram, live_local_clients, now_ms);
-            }
+            pb::PACKET_AUTHENTICATED => self.on_mac_frame(ep, datagram, live_local_clients, now_ms),
             _ => {}
         }
-        None
     }
 
     fn on_peer_hello(&mut self, ep: TrunkEndpoint, d: &[u8], now_ms: u64) {
@@ -1563,7 +1549,6 @@ impl FederationEngine {
                     key: rx_key,
                     highest_rx_seq: 0,
                     rx_window_mask: 0,
-                    partial: HashMap::new(),
                 },
                 previous: prev_rx,
                 tx_seq: 1,
@@ -1611,39 +1596,11 @@ impl FederationEngine {
     }
 
     fn send_mac_frame_to_neighbor(&mut self, neighbor_id: NodeId, inner_kind: u8, body: &[u8]) {
-        if let Some(packet) = self.mac_packet(neighbor_id, inner_kind, body) {
-            self.enqueue(packet);
-        }
-    }
-
-    pub(crate) fn wrap_trunk(
-        &mut self,
-        ep: TrunkEndpoint,
-        packet: &[u8],
-    ) -> Option<Vec<OutboundTrunkPacket>> {
-        let id = self.neighbor_id(ep)?;
-        if packet.is_empty() || packet.len() > UDP_CAP {
-            return None;
-        }
-        if packet.len() <= TRUNK_BODY {
-            return Some(vec![self.mac_packet(id, INNER_TRUNK, packet)?]);
-        }
-        let (head, tail) = packet.split_at(TRUNK_BODY);
-        Some(vec![
-            self.mac_packet(id, INNER_HEAD, head)?,
-            self.mac_packet(id, INNER_TAIL, tail)?,
-        ])
-    }
-
-    fn mac_packet(
-        &mut self,
-        neighbor_id: NodeId,
-        inner_kind: u8,
-        body: &[u8],
-    ) -> Option<OutboundTrunkPacket> {
-        let n = self.neighbors.get_mut(&neighbor_id)?;
+        let Some(n) = self.neighbors.get_mut(&neighbor_id) else {
+            return;
+        };
         let seq = n.tx_seq;
-        n.tx_seq = n.tx_seq.checked_add(1)?;
+        n.tx_seq = n.tx_seq.saturating_add(1);
 
         let message = pb::Control {
             kind: inner_kind.into(),
@@ -1658,10 +1615,14 @@ impl FederationEngine {
             mac: &mac[..32],
         }
         .encode();
-        (frame.len() <= UDP_CAP).then_some(OutboundTrunkPacket {
-            dst: n.ep,
+        if frame.len() > UDP_CAP {
+            return;
+        }
+        let dst = n.ep;
+        self.enqueue(OutboundTrunkPacket {
+            dst,
             payload: frame,
-        })
+        });
     }
 
     fn on_mac_frame(
@@ -1670,24 +1631,32 @@ impl FederationEngine {
         d: &[u8],
         live_local_clients: &[(NodeId, u16, Option<SocketAddr>)],
         now_ms: u64,
-    ) -> Option<Vec<u8>> {
-        let frame = pb::Authenticated::read(d)?;
-        if frame.mac.len() != 32 {
-            return None;
-        }
-        let message = pb::Control::read(frame.message)?;
-        let Ok(inner_kind) = u8::try_from(message.kind) else {
-            return None;
+    ) {
+        let Some(frame) = pb::Authenticated::read(d) else {
+            return;
         };
-        let &neighbor_id = self.neighbor_by_ep.get(&ep)?;
+        if frame.mac.len() != 32 {
+            return;
+        }
+        let Some(message) = pb::Control::read(frame.message) else {
+            return;
+        };
+        let Ok(inner_kind) = u8::try_from(message.kind) else {
+            return;
+        };
+        let Some(&neighbor_id) = self.neighbor_by_ep.get(&ep) else {
+            return;
+        };
         let seq = message.sequence;
         let wire_tag = frame.mac;
         let body = message.body;
         let mac_in = frame.message;
         {
-            let n = self.neighbors.get_mut(&neighbor_id)?;
+            let Some(n) = self.neighbors.get_mut(&neighbor_id) else {
+                return;
+            };
             if message.source != n.short_id {
-                return None;
+                return;
             }
             // Select the authenticating generation before changing any
             // replay state. A duplicate never falls through to another key.
@@ -1699,15 +1668,12 @@ impl FederationEngine {
             {
                 old
             } else {
-                return None;
+                return;
             };
             if !rx.accept_seq(seq) {
-                return None;
+                return;
             }
             n.last_rx_ms = now_ms;
-            if matches!(inner_kind, INNER_TRUNK | INNER_HEAD | INNER_TAIL) {
-                return rx.trunk(inner_kind, seq, body);
-            }
         }
 
         match inner_kind {
@@ -1715,12 +1681,14 @@ impl FederationEngine {
                 self.send_mac_frame_to_neighbor(neighbor_id, INNER_PONG, body);
             }
             INNER_PONG => {
-                let pb::Ping { sent_ms } = pb::Ping::read(body)?;
+                let Some(pb::Ping { sent_ms }) = pb::Ping::read(body) else {
+                    return;
+                };
                 if let Some(n) = self.neighbors.get_mut(&neighbor_id) {
                     n.quality.pong(sent_ms, now_ms);
                 }
             }
-            INNER_GOSSIP_RELAYS => self.on_gossip_relays(body),
+            INNER_GOSSIP_RELAYS => self.on_gossip_relays(ep, body),
             INNER_PK_CHUNK => self.on_pk_chunk(neighbor_id, body, now_ms),
             INNER_LSA_CHUNK => self.on_signed_blob_chunk(
                 neighbor_id,
@@ -1739,7 +1707,6 @@ impl FederationEngine {
             INNER_ROUTE_QUERY => self.on_route_query(neighbor_id, body, live_local_clients, now_ms),
             _ => {}
         }
-        None
     }
 
     fn broadcast_gossip(&mut self, now_ms: u64) {
@@ -1797,7 +1764,7 @@ impl FederationEngine {
         }
     }
 
-    fn on_gossip_relays(&mut self, body: &[u8]) {
+    fn on_gossip_relays(&mut self, source: TrunkEndpoint, body: &[u8]) {
         if !self.enable_gossip || body.is_empty() {
             return;
         }
@@ -1822,12 +1789,19 @@ impl FederationEngine {
             else {
                 continue;
             };
+            let source_ip = canonicalize_socket_addr(source.addr).ip();
+            let validate = |addr| {
+                let addr = canonicalize_socket_addr(addr);
+                (Some(addr) != self.adv_udp
+                    && Some(addr) != self.adv_tcp
+                    && ncmesh::service::is_valid_relay_hint_addr(addr, Some(source_ip)))
+                .then_some(addr)
+            };
+            let u_opt = u_opt.and_then(validate);
+            let t_opt = t_opt.and_then(validate);
             let Some(primary_key) = u_opt.or(t_opt) else {
                 continue;
             };
-            if Some(primary_key) == self.adv_udp || Some(primary_key) == self.adv_tcp {
-                continue;
-            }
             let bucket = SubnetBucket::from_addr(primary_key);
             let subnet_taken = self
                 .targets
@@ -1844,6 +1818,7 @@ impl FederationEngine {
                     is_static: false,
                     udp_failures: 0,
                     last_dial_ms: 0,
+                    failed_dials: 0,
                 },
             );
             if u_opt.is_none()
@@ -2460,6 +2435,29 @@ mod routing_tests {
     use super::*;
 
     #[test]
+    fn bridge_hit_only_refreshes_the_matching_target() {
+        let mut table = BridgeTable::new();
+        let relay = [1; RELAY_SHORT_ID_SIZE];
+        let first = table.get_or_insert(relay, 1, None, 0, |_| false).unwrap();
+        let second = table.get_or_insert(relay, 2, None, 1, |_| false).unwrap();
+        let addr = "127.0.0.1:42".parse().unwrap();
+        let hit = table
+            .get_or_insert(relay, 2, Some(addr), BRIDGE_TTL_MS, |_| false)
+            .unwrap();
+        assert_eq!(hit.vcid, second.vcid);
+        assert_eq!(table.by_vcid[&hit.vcid].direct_addr, addr);
+        assert!(table.by_vcid.contains_key(&first.vcid));
+        let replacement = table
+            .get_or_insert(relay, 1, None, BRIDGE_TTL_MS, |_| false)
+            .unwrap();
+        assert_ne!(replacement.vcid, first.vcid);
+        assert!(!table.by_vcid.contains_key(&first.vcid));
+        assert_eq!(table.by_target[&(relay, 1)], replacement.vcid);
+        table.prune(2 * BRIDGE_TTL_MS);
+        assert!(table.by_vcid.is_empty() && table.by_target.is_empty());
+    }
+
+    #[test]
     fn rekey_preserves_old_duplicates_and_independent_progress() {
         let mut receiver = FederationEngine::new(
             SigningSeed::generate().unwrap(),
@@ -2534,75 +2532,6 @@ mod routing_tests {
     }
 
     #[test]
-    fn trunk_envelopes_authenticate_before_reassembly_and_fit_the_mtu() {
-        let mut a = FederationEngine::new(
-            SigningSeed::generate().unwrap(),
-            None,
-            None,
-            &[],
-            &[],
-            &[],
-            false,
-        )
-        .unwrap();
-        let mut b = FederationEngine::new(
-            SigningSeed::generate().unwrap(),
-            None,
-            None,
-            &[],
-            &[],
-            &[],
-            false,
-        )
-        .unwrap();
-        let ep = TrunkEndpoint {
-            addr: "127.0.0.1:42".parse().unwrap(),
-            is_tcp: false,
-        };
-        a.install_neighbor(
-            b.local_id,
-            b.local_pk,
-            ep,
-            None,
-            None,
-            Secret([1; 32]),
-            Secret([2; 32]),
-            1,
-            &[],
-            0,
-        );
-        b.install_neighbor(
-            a.local_id,
-            a.local_pk,
-            ep,
-            None,
-            None,
-            Secret([2; 32]),
-            Secret([1; 32]),
-            1,
-            &[],
-            0,
-        );
-        for size in [1, TRUNK_BODY, TRUNK_BODY + 1, UDP_CAP] {
-            let bytes = (0..size).map(|i| i as u8).collect::<Vec<_>>();
-            let packets = a.wrap_trunk(ep, &bytes).unwrap();
-            assert!(packets.iter().all(|p| p.payload.len() <= UDP_CAP));
-            assert_eq!(packets.len(), size.div_ceil(TRUNK_BODY));
-            let mut changed = packets[0].payload.clone();
-            *changed.last_mut().unwrap() ^= 1;
-            assert!(b.on_packet(ep, &changed, &[], 1).is_none());
-            if packets.len() == 2 {
-                assert!(b.on_packet(ep, &packets[1].payload, &[], 2).is_none());
-            }
-            assert_eq!(b.on_packet(ep, &packets[0].payload, &[], 3), Some(bytes));
-            for p in packets {
-                assert!(b.on_packet(ep, &p.payload, &[], 4).is_none());
-            }
-        }
-        assert!(a.wrap_trunk(ep, &[0; UDP_CAP + 1]).is_none());
-    }
-
-    #[test]
     fn rotated_seeds_drop_old_trunks_and_preserve_unchanged_transports() {
         let a = "127.0.0.1:8000".parse().unwrap();
         let b = "127.0.0.1:8001".parse().unwrap();
@@ -2626,49 +2555,6 @@ mod routing_tests {
         assert!(engine.drain_needed_tcp_connectors().is_empty());
         assert_eq!(engine.replace_seeds(&[b, c], &[], 3), [c]);
         assert!(engine.targets[&c].tcp_addr.is_none());
-    }
-
-    #[test]
-    fn presence_refresh_is_bounded_and_advances_under_churn() {
-        let mut engine = FederationEngine::new(
-            SigningSeed::generate().unwrap(),
-            None,
-            None,
-            &[],
-            &[],
-            &[],
-            false,
-        )
-        .unwrap();
-        let ep = TrunkEndpoint {
-            addr: "127.0.0.1:42".parse().unwrap(),
-            is_tcp: false,
-        };
-        engine.directory.insert(
-            [2; 8],
-            RouteNextHop {
-                neighbor_ep: ep,
-                total_cost_ms: 1,
-                hops: 1,
-            },
-        );
-        let clients = (1..=100)
-            .map(|i| (NodeId([i; 48]), u16::from(i), None))
-            .collect::<Vec<_>>();
-        engine.on_tick(&clients, 100);
-        assert_eq!(engine.local_presence_seq, PRESENCE_BATCH as u64);
-        assert!(engine.local_published_at.contains_key(&(clients[0].0, 1)));
-        engine.local_published_at.clear();
-        engine.on_tick(&clients, 200);
-        assert_eq!(engine.local_presence_seq, (2 * PRESENCE_BATCH) as u64);
-        assert!(engine.local_published_at.contains_key(&(clients[32].0, 33)));
-        for _ in 0..MAX_OUTBOX + 1 {
-            engine.enqueue(OutboundTrunkPacket {
-                dst: ep,
-                payload: Vec::new(),
-            });
-        }
-        assert_eq!(engine.drain_outbox().len(), MAX_OUTBOX);
     }
 
     #[test]
@@ -2761,6 +2647,49 @@ mod routing_tests {
         assert_eq!(found[0].slot_idx, 17);
         assert!(relays[1].next_hop(&ids[0].short_relay_id()).is_some());
         assert!(relays[1].next_hop(&ids[5].short_relay_id()).is_none());
+    }
+
+    #[test]
+    fn presence_refresh_is_bounded_and_advances_under_churn() {
+        let mut engine = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let ep = TrunkEndpoint {
+            addr: "127.0.0.1:42".parse().unwrap(),
+            is_tcp: false,
+        };
+        engine.directory.insert(
+            [2; 8],
+            RouteNextHop {
+                neighbor_ep: ep,
+                total_cost_ms: 1,
+                hops: 1,
+            },
+        );
+        let clients = (1..=100)
+            .map(|i| (NodeId([i; 48]), u16::from(i), None))
+            .collect::<Vec<_>>();
+        engine.on_tick(&clients, 100);
+        assert_eq!(engine.local_presence_seq, PRESENCE_BATCH as u64);
+        assert!(engine.local_published_at.contains_key(&(clients[0].0, 1)));
+        engine.local_published_at.clear();
+        engine.on_tick(&clients, 200);
+        assert_eq!(engine.local_presence_seq, (2 * PRESENCE_BATCH) as u64);
+        assert!(engine.local_published_at.contains_key(&(clients[32].0, 33)));
+        for _ in 0..MAX_OUTBOX + 1 {
+            engine.enqueue(OutboundTrunkPacket {
+                dst: ep,
+                payload: Vec::new(),
+            });
+        }
+        assert_eq!(engine.drain_outbox().len(), MAX_OUTBOX);
     }
 
     #[test]
@@ -2893,5 +2822,66 @@ mod routing_tests {
             link.ping(sent + PING_INTERVAL_MS);
         }
         assert_eq!(choose(link.cost_ms()), 1);
+    }
+
+    #[test]
+    fn gossip_filters_each_transport_and_expires_unreachable_targets() {
+        let local = "127.0.0.1:8000".parse().unwrap();
+        let mut engine = FederationEngine::new(
+            SigningSeed::generate().unwrap(),
+            Some(local),
+            None,
+            &[],
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+        let id = SigningSeed::generate()
+            .unwrap()
+            .public_key()
+            .unwrap()
+            .node_id();
+        let gossip = |engine: &mut FederationEngine, source: &str, target: &str| {
+            let item = pb::Advertisement {
+                relay: id.as_bytes(),
+                udp: &[],
+                tcp: &encode_endpoint(Some(target.parse().unwrap())),
+            }
+            .encode();
+            engine.on_gossip_relays(
+                TrunkEndpoint {
+                    addr: source.parse().unwrap(),
+                    is_tcp: false,
+                },
+                &pb::Gossip {
+                    entries: vec![&item],
+                }
+                .encode(),
+            );
+        };
+        for dst in [
+            "[::ffff:127.0.0.1]:8001",
+            "169.254.1.1:80",
+            "[fe80::1]:80",
+            "10.0.0.1:80",
+            "[fd00::1]:80",
+            "0.0.0.0:80",
+            "224.0.0.1:80",
+        ] {
+            gossip(&mut engine, "192.0.2.1:80", dst);
+        }
+        gossip(&mut engine, "127.0.0.1:8002", "[::ffff:127.0.0.1]:8000");
+        assert!(engine.targets.is_empty());
+        gossip(&mut engine, "127.0.0.1:8002", "[::ffff:127.0.0.1]:8001");
+        let target = "127.0.0.1:8001".parse().unwrap();
+        assert_eq!(engine.drain_needed_tcp_connectors(), [target]);
+        for tick in 1..=9 {
+            engine.on_tick(&[], tick * DIAL_RETRY_INTERVAL_MS);
+            engine.drain_outbox();
+            engine.drain_needed_tcp_connectors();
+        }
+        assert!(!engine.wants_tcp(target));
+        assert!(engine.targets.is_empty() && engine.outbound_hs.is_empty());
     }
 }
