@@ -17,8 +17,12 @@
 8 discovery ncmesh service::tests::only_unanswered_active_tcp_relays_need_probes
 8 discovery meshgo-tests TestIdleRegistrationRetriesOnce
 
-9 enrollment ncmesh service::tests::enrollment_retries_after_invalid_assembly_and_full_capacity
-9 enrollment meshgo-tests TestWrongInviteDoesNotConsumeToken
+9 enrollment ncmesh service::tests::enrollment_retries_after_invalid_cookie_and_full_capacity
+9 enrollment ncmesh service::tests::unknown_id_does_not_create_enrollment_or_peer_state
+9 enrollment ncmesh service::tests::sealed_enrollment_retries_after_inconsistent_fragments
+9 enrollment meshgo-tests TestPrivateContactFormat
+9 enrollment meshgo-tests TestDenied
+9 enrollment meshgo-tests TestWrongContactDoesNotConsumeActivation
 9 enrollment relay_node three_relay_mixed_udp_and_tcp_trunk_invite_enrollment_and_stream_mux
 9 enrollment ncmesh service::tests::failed_peer_save_restores_the_dial_and_reuses_its_connector
 9 enrollment meshgo-tests TestInviteAndReopen

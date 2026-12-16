@@ -82,11 +82,14 @@ async fn closing_responder_can_restart_on_a_new_port_while_the_initiator_stays_u
     peers.sort_by_key(|(id, _)| *id.as_bytes());
     let [(target, host_dir), (source, peer_dir)] = peers;
     let bind = "127.0.0.1:0".parse().unwrap();
-    let mut config = MeshServiceConfig::new(host_dir.path(), bind);
-    config.allowed_peer_ids.push(source);
+    let config = MeshServiceConfig::new(host_dir.path(), bind);
     let (host, rx, mut changes, worker) = MeshService::start_observed(config).await.unwrap();
     let (mux, _) = MeshStreamMux::new(host.clone(), rx);
-    let destination = MeshAddress::new(target).with_direct_addrs([host.local_addr()]);
+    let destination = host
+        .create_invite(Duration::from_secs(60), true, false)
+        .await
+        .unwrap()
+        .with_direct_addrs([host.local_addr()]);
 
     let mut retired = None;
     for code in [0, 17] {
@@ -94,7 +97,12 @@ async fn closing_responder_can_restart_on_a_new_port_while_the_initiator_stays_u
         let (peer, rx, task) = MeshService::start(config).await.unwrap();
         let addr = peer.local_addr();
         let (client, _) = MeshStreamMux::new(peer.clone(), rx);
-        peer.connect_address(destination.clone()).await.unwrap();
+        let address = if retired.is_none() {
+            destination.clone()
+        } else {
+            destination.without_invite()
+        };
+        peer.connect_address(address).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             let Some(PeerEvent::Active(status)) = changes.recv().await else {
                 panic!("expected an authenticated connection");

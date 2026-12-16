@@ -66,10 +66,18 @@ _Static_assert(_Generic(&mesh_rate_bucket_take,
 size_t mesh_ffi_sizeof_path(void) { return sizeof(mesh_path); }
 size_t mesh_ffi_alignof_path(void) { return _Alignof(mesh_path); }
 
+_Static_assert(MESH_M1_SIZE == 3562 && MESH_HEADER_SIZE == 237 && MESH_TRANSCRIPT_SIZE == 11432,
+               "pinned handshake ABI");
+_Static_assert(_Generic(&mesh_link_init,
+    mesh_status (*)(mesh_link *, const uint8_t *, const uint8_t *, const uint8_t *,
+                    const uint8_t *, const uint8_t *, uint64_t): 1, default: 0), "link keys ABI");
+
 /* Largest M1 fragment includes the cookie and a nonzero index. */
 _Static_assert(MESH_FLIGHT_CHUNK + 154 <= MESH_RELAY_TRUNK_MAX_INNER, "handshake trunk MTU");
-_Static_assert(2 * MESH_ENROLL_PART_SIZE == MESH_PK_SIZE, "v0 signing key geometry");
-_Static_assert(MESH_ENROLL_PUSH_SIZE <= MESH_RELAY_TRUNK_MAX_INNER, "enrollment trunk MTU");
+_Static_assert(MESH_INTRO_SIZE == 4240 && MESH_INTRO_PART_SIZE == 848 &&
+               MESH_INTRO_PUSH_SIZE == 1035, "sealed introduction ABI");
+_Static_assert(MESH_INTRO_PARTS * MESH_INTRO_PART_SIZE == MESH_INTRO_SIZE, "whole fragments");
+_Static_assert(MESH_INTRO_PUSH_SIZE <= MESH_RELAY_TRUNK_MAX_INNER, "enrollment trunk MTU");
 _Static_assert(MESH_DATA_HEADER_SIZE + MESH_CHUNK + MESH_RECORD_OVERHEAD <=
                    MESH_RELAY_TRUNK_MAX_INNER,
                "record trunk MTU");

@@ -17,7 +17,6 @@ uint32_t mesh_packet_kind(const uint8_t *d, uint32_t len) {
     if (p._has.enroll_probe) return packet_single(&p, p.enroll_probe, PACKET_ENROLL_PROBE) ? PACKET_ENROLL_PROBE : 0;
     if (p._has.enroll_cookie) return packet_single(&p, p.enroll_cookie, PACKET_ENROLL_COOKIE) ? PACKET_ENROLL_COOKIE : 0;
     if (p._has.enroll_push) return packet_single(&p, p.enroll_push, PACKET_ENROLL_PUSH) ? PACKET_ENROLL_PUSH : 0;
-    if (p._has.enroll_reply) return packet_single(&p, p.enroll_reply, PACKET_ENROLL_REPLY) ? PACKET_ENROLL_REPLY : 0;
     if (p._has.neighbor_hello) return packet_single(&p, p.neighbor_hello, PACKET_NEIGHBOR_HELLO) ? PACKET_NEIGHBOR_HELLO : 0;
     if (p._has.neighbor_cookie) return packet_single(&p, p.neighbor_cookie, PACKET_NEIGHBOR_COOKIE) ? PACKET_NEIGHBOR_COOKIE : 0;
     if (p._has.auth_init) return packet_single(&p, p.auth_init, PACKET_AUTH_INIT) ? PACKET_AUTH_INIT : 0;
@@ -527,6 +526,44 @@ bool mesh_pb_read_Query(struct RawQuery *dst,const uint8_t *src,size_t len) {
     dst->requester=r.requester;
     dst->id=r.id;
     dst->target=r.target;
+    return true;
+}
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
+size_t mesh_pb_write_PrivateAddress(struct RawPrivateAddress *src,uint8_t *dst,size_t cap) {
+    wire_PrivateAddress m={0};
+    m.version=src->version;
+    m.content=src->content;
+    size_t n=wire_PrivateAddress_size(&m);
+    if(dst==NULL || n>cap) return n;
+    return wire_PrivateAddress_encode_at(&m,dst,0);
+}
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
+bool mesh_pb_read_PrivateAddress(struct RawPrivateAddress *dst,const uint8_t *src,size_t len) {
+    wire_PrivateAddress_reader r;
+    if(!PB_READ(PrivateAddress,r,src,len)) return false;
+    dst->version=r.version;
+    dst->content=r.content;
+    return true;
+}
+/*@ requires \valid_read(src);
+    requires dst == \null || cap == 0 || \valid(dst + (0 .. cap - 1)); */
+size_t mesh_pb_write_ContactKeys(struct RawContactKeys *src,uint8_t *dst,size_t cap) {
+    wire_ContactKeys m={0};
+    m.verification_key=src->verification_key;
+    m.encapsulation_key=src->encapsulation_key;
+    size_t n=wire_ContactKeys_size(&m);
+    if(dst==NULL || n>cap) return n;
+    return wire_ContactKeys_encode_at(&m,dst,0);
+}
+/*@ requires \valid(dst);
+    requires len == 0 || \valid_read(src + (0 .. len - 1)); */
+bool mesh_pb_read_ContactKeys(struct RawContactKeys *dst,const uint8_t *src,size_t len) {
+    wire_ContactKeys_reader r;
+    if(!PB_READ(ContactKeys,r,src,len)) return false;
+    dst->verification_key=r.verification_key;
+    dst->encapsulation_key=r.encapsulation_key;
     return true;
 }
 /*@ requires \valid_read(src);

@@ -16,7 +16,7 @@ func TestConcurrentSeedPublication(t *testing.T) {
 	for i := range results {
 		wg.Go(func() {
 			<-begin
-			b, err := loadSeed(path)
+			b, err := loadSeed(path, filepath.Dir(path))
 			if err != nil {
 				t.Errorf("loadSeed: %v", err)
 				return

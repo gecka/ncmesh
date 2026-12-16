@@ -2,14 +2,23 @@
 
 ncmesh provides a post-quantum peer-to-peer secure channel. Each peer has a
 self-certifying 48-byte identity. Peers can communicate over direct UDP or use
-up to four relays over UDP or TCP. Enrollment exchanges public keys in two parts
-and checks them against the identities in `ncmesh://` addresses.
+up to four relays over UDP or TCP. An ID can be public. To pair, one peer activates
+a private address containing its verification and encapsulation keys and
+shares it through a confidential, authenticated channel. The caller derives
+the target ID from its verification key and sends its own two keys in an
+encrypted introduction. Both peers save the contact after authentication.
+A `.contact` file contains both keys and must stay private. The public
+`identity.pub` contains only the verification key.
+
+The private address stays the same for a given identity. Treat every copy
+as sensitive. A single-use activation ends on successful pairing or expiry.
+Reactivating the address makes earlier copies usable again.
 
 The [protobuf schemas](https://github.com/norma-core/ncmesh/tree/main/protobufs/mesh) define the network messages.
 Generated Gremlin C readers borrow byte fields from the original packet. TCP
 uses the same datagrams with a canonical varint length prefix.
 
-The protocol is the R1 signed-KEM session profile: a four-flight handshake
+The signed-KEM session profile uses a four-flight handshake
 (ML-KEM-768, ML-DSA-65), ChaCha20-Poly1305 records, and rekeying by replacing
 the whole session with a freshly authenticated one.
 
@@ -26,13 +35,12 @@ use ncmesh::stream::MeshStreamMux;
 ```
 
 The `ncmesh` crate builds the C11 core against AWS-LC. Each endpoint derives a
-domain-separated signing key from `.crypto_seed`. The [durable store](https://github.com/norma-core/ncmesh/blob/main/src/shared/mesh/rust/store.rs)
+signing and decryption keys in separate domains from `.crypto_seed`. The [durable store](https://github.com/norma-core/ncmesh/blob/main/src/shared/mesh/rust/store.rs)
 persists peers and sequence state, and the [address module](https://github.com/norma-core/ncmesh/blob/main/src/shared/mesh/rust/address.rs)
 handles `ncmesh://` URIs and single-use invites.
 
 [MeshService](https://github.com/norma-core/ncmesh/blob/main/src/shared/mesh/rust/service.rs) manages discovery, peer connections and path
-selection. Peers exchange public keys during enrollment and verify them against
-their IDs. [MeshStreamMux](https://github.com/norma-core/ncmesh/blob/main/src/shared/mesh/rust/stream.rs) provides reliable, ordered byte
+selection. Paired peers reconnect by ID using their saved keys. [MeshStreamMux](https://github.com/norma-core/ncmesh/blob/main/src/shared/mesh/rust/stream.rs) provides reliable, ordered byte
 streams over the same session as [chunked messages](https://github.com/norma-core/ncmesh/blob/main/src/shared/mesh/rust/chunk.rs) of 1 to
 8,192 bytes.
 
@@ -242,7 +250,7 @@ The signing key is a 32-byte ML-DSA-65 seed. A link keeps its own copy until
 | Link | One peer end to end: the pending attempt, one reassembly, the timers, active/probed routes (`PATH_CHALLENGE` / `PATH_RESPONSE`), side-B `REKEY_REQUEST` signalling, authenticated `CLOSE` teardown (`mesh_link_close` / `MESH_LINK_CLOSED`), and the sessions, driven by `mesh_link_receive` and `mesh_link_poll` / `mesh_link_poll_to` |
 | Hub | Several peers on one socket: dispatch by session id, route and association, and a per-route pool of M1 reassemblies (`mesh_hub_receive`) |
 | Relay & multi-hop trunks | Cookie-gated bindings, rate limits and up to four relays. Base headers use at most 26 bytes for Forward and 37 for Trunk. Optional hop fields use at most 36 bytes on activation and path checks. DATA keeps the full payload budget. |
-| Decentralized enrollment | 182-byte Probe and Cookie, two 1,163-byte Push packets and two 1,103-byte Reply packets. Each carries half of the 1,952-byte public key where applicable. |
+| Decentralized enrollment | 182-byte Probe and Cookie, five authenticated 1,035-byte Push packets carrying one sealed introduction. |
 | Stream multiplex | Variable overhead up to 40 bytes, at most 984 payload bytes per segment and a 64-slot SACK window. |
 | Session | Current, candidate and previous sessions; READY activation; rekey with a grace period; deadlines and budgets |
 | Replay window | Accept each record number at most once within the last 1,024 |
@@ -320,21 +328,43 @@ generate keys, connect all three pairs over unconnected UDP sockets via
 `mesh_hub_receive`, exchange messages, rebind one peer's UDP socket to a fresh
 ephemeral port mid-session, validate the new route with `PATH_CHALLENGE` /
 `PATH_RESPONSE`, and exchange messages on the new route. Second, two processes
-with no initial peer addresses discover each other and bootstrap an R1 session
+with no initial peer addresses discover each other and bootstrap a session
 through an untrusted relay process, then probe the discovered direct
 UDP route and migrate off the relay onto direct peer-to-peer UDP. They run
 against AWS-LC 0.47.
 
-**Symbolic models (`make symbolic`).** `proofs/handshake.spthy` models the
-four-flight handshake in Tamarin for any number of endpoints and concurrent
-runs, against a network attacker who can also reveal signing keys, ephemeral
-secrets, session roots and individual traffic keys. The model checks mutual
-authentication, key confirmation, unique completion by the responder and
-secrecy of the session root even if both signing keys leak later. It also
-checks the two traffic keys derived by `mesh_traffic_derive`. Given the
-handshake secrecy assumptions, revealing traffic keys from other sessions
-or the reverse direction of this session does not reveal the selected key.
-A control trace demonstrates a leak confined to one direction.
+**Symbolic models (`make symbolic`).** The pairing and session proofs use
+three complementary models.
+
+- `proofs/introduction.spthy` starts with a private transfer of the target's
+  verification and ML-KEM encapsulation keys. The caller derives the target
+  ID from the verification key and encrypts its own two keys in one message.
+  The model treats fragments as one authenticated ciphertext. It checks
+  the origin of the introduction and confidentiality of both caller keys.
+  A witness shows that anyone with both target keys can reconstruct the
+  admission credential. There is no independent invitation secret.
+- `proofs/enroll.spthy` gives the network every node ID and even the
+  verification keys at provisioning. It checks that observing a probe or
+  knowing an ID cannot authorize a new peer. It models cookie return
+  routability, signing subkey isolation, the ID hash check, and one
+  activation of a single-use contact. The target consumes it after checking
+  the caller's signature and key confirmation. The stored pin must match
+  both keys in the sealed introduction. Separate traces cover
+  successful pairing and reconnecting by ID with a saved two-key pin.
+  Reactivating the same contact lies outside this model.
+- `proofs/handshake.spthy` checks the four-flight session using pinned
+  keys. The first flight carries a signed header. The responder makes a
+  fresh encapsulation to the initiator's pinned key. The model checks mutual
+  authentication, key confirmation, unique completion by the responder,
+  and secrecy of the session root and directional traffic keys. It allows
+  disclosure of signing keys, contacts, per-session secrets, roots and
+  individual traffic keys. A witness shows that losing the initiator's
+  long-term decryption key later exposes a recorded session.
+
+These are separate symbolic proofs. They assume an ideal KEM ciphertext
+hides its recipient's encapsulation key. They do not establish this property
+for ML-KEM or verify the wire encoding.
+
 `proofs/path.spthy` models post-handshake path validation over explicit routes
 against source spoofing, route eavesdropping, wormhole relays and session-key
 compromise, proving challenge-token secrecy, peer challenge-response
@@ -350,19 +380,7 @@ that preference. This can suppress reports or disrupt delivery to a client
 that expects fixed fields. Neither choice authenticates the peer.
 `proofs/lifecycle.spthy` models sequence-floor
 anti-rollback, node-wide multi-key AEAD verification horizons, and suspend-aware
-session expiry. `proofs/enroll.spthy` models `.crypto_seed` subkey isolation
-against compromise of another signing subkey, enrollment cookie
-return-routability, self-certifying `NodeId == H(pk)` key-substitution
-resistance (plus the `R2` negative-control witness when the hash check is
-omitted), and single-use invite authentication and burn-after-R1.
-The enrollment policy checks require prior authorization even when the target
-enables open enrollment. One check covers a new peer joining after another
-peer's plaintext probe becomes visible. The other covers every source of a
-public ID. Both use the target's durable pin after R1 as the point of admission.
-Publishing an ID at provisioning already makes it public in this model, so
-the probe establishes observation order without proving first disclosure.
-The current open policy contradicts these requirements. The model omits saved
-peers and explicitly configured allowlists.
+session expiry.
 `proofs/stream.spthy` models protobuf stream multiplexing (ports 1 and 2), proving per-stream and per-port data/reply authenticity and
 isolation, role-parity collision freedom, tombstone duplicate-SYN rejection
 (plus the negative-control witness when tombstones are omitted), and
@@ -371,8 +389,8 @@ inter-relay federation across three relays (`Client A -> R1 -> R2 -> R3 -> Clien
 proving OSPF Two-Way signed LSA route-hijack prevention (plus the one-way LSA
 hijack negative-control witness when mutual two-way adjacency checks are
 omitted), signed client-presence home-relay authenticity, strict `hop_ttl`
-transit decrement and termination, and end-to-end R1 authentication and
-forward secrecy across compromised multi-hop relays.
+transit decrement and termination, and end-to-end session authentication and
+secrecy across compromised relays while the decryption key remains private.
 
 `proofs/trunk.spthy` models a receive slot in two key generations. It
 checks hop authentication under an explicit key reveal rule, acceptance
@@ -427,7 +445,7 @@ PATH=$PWD/build/tools/tamarin:$PWD/build/tools/maude:$PATH make symbolic
 | `make smoke` | The same plus the vacuity checks; this is the one to run before a push | 40 to 60 minutes |
 | `make prove-relay-reports` | Checks the C contracts and runtime guards for relay reports with smoke tests | about 20 minutes |
 | `make prove WP_FCT=mesh_slot_open,mesh_session_open` | Proves only the named functions, for work in progress | a minute or two |
-| `make symbolic` | Checks all 9 Tamarin models (`handshake`, `path`, `relay`, `lifecycle`, `enroll`, `stream`, `observations`, `federation`, `trunk`). Defaults to a 16 GB heap limit | Depends on proof search, especially the three-relay witness |
+| `make symbolic` | Checks all 10 Tamarin models (`handshake`, `path`, `relay`, `lifecycle`, `enroll`, `introduction`, `stream`, `observations`, `federation`, `trunk`). Defaults to a 16 GB heap limit | Depends on proof search, especially the three-relay witness |
 
 The run succeeds only if it ends with `Proved goals: N / N` and exit status
 0. Settings, all overridable on the command line:
@@ -445,8 +463,8 @@ including the AWS-LC build.
 
 ## Limits of that evidence
 
-- The proofs are not run in CI. They hold for the commit they were last run
-  on by hand; the pull request states the figures for its head.
+- CI runs the introduction, enrollment and handshake models. The other
+  symbolic models and Frama-C proofs run separately.
 - The two kinds of proof are not connected. WP covers the C code against its
   contracts, which for the handshake are memory safety and the state it ends
   in; Tamarin covers an idealised protocol. That the C handshake follows the

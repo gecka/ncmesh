@@ -504,7 +504,7 @@ impl MeshStreamMux {
             .map_err(|_| MeshError::Timeout)?
     }
 
-    /// Waits until `peer_id` has an active post-quantum R1 session.
+    /// Waits until `peer_id` has an active post-quantum R2 session.
     pub async fn wait_peer_connected(
         &self,
         peer_id: NodeId,
@@ -2356,8 +2356,7 @@ mod tests {
             |name| MeshServiceConfig::new(dir.path().join(name), "127.0.0.1:0".parse().unwrap());
         let (sender, mut sent, sender_job) = MeshService::start(config("sender")).await.unwrap();
         let peer_id = sender.local_node_id();
-        let mut cfg = config("receiver");
-        cfg.allowed_peer_ids.push(peer_id);
+        let cfg = config("receiver");
         let (h, events, job) = MeshService::start(cfg).await.unwrap();
         let mut m = MuxWorker::new(
             h.clone(),
@@ -2369,7 +2368,9 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(8), async {
             sender
                 .connect_address(
-                    crate::address::MeshAddress::new(h.local_node_id())
+                    h.create_invite(Duration::from_secs(60), true, false)
+                        .await
+                        .unwrap()
                         .with_direct_addrs([h.local_addr()]),
                 )
                 .await

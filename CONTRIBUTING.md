@@ -52,8 +52,8 @@ Run `make -C src/shared/mesh prove-trunk` for the hop envelopes, Trunk
 framing and transit step.
 For changes to the protocol models, run
 `make -C src/shared/mesh symbolic`. The [core guide](src/shared/mesh/README.md#running-the-checks)
-lists the proof tools and expected runtimes. Run the enrollment checks alone with
-`make -C src/shared/mesh symbolic SYMBOLIC_MODELS=enroll`. These proofs run
+lists the proof tools and expected runtimes. Run the PR proofs with
+`make -C src/shared/mesh symbolic SYMBOLIC_MODELS="enroll introduction handshake" TAMARIN_RTS="-N2 -M5G"`. These proofs run
 separately from `make check`.
 
 ## GitHub checks
@@ -61,8 +61,8 @@ separately from `make check`.
 Pull requests and pushes to `main` run the Rust, Go, Python and Node suites on Linux
 x86-64, Linux ARM64 and macOS ARM64. Linux x86-64 also runs lint, Go/C parity, the C
 sanitizers, simulator configuration checks and `make test-sim` under Docker.
-The enrollment job requires Tamarin to verify both public-ID admission properties
-on all traces. A counterexample or an unfinished proof fails the job. The slow
+The enrollment job checks public-ID admission, private introductions and
+session secrecy in Tamarin. A counterexample or unfinished proof fails the job. The slow
 mobile profile, six-phase lab and remaining proof suites run separately.
 
 The [Windows x86-64 job](.github/workflows/ci.yml) builds `mesh-node` and

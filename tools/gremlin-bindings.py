@@ -11,7 +11,9 @@ core = Path("src/shared/mesh")
 
 def schema_text(name):
     text = Path(f"protobufs/mesh/{name}.proto").read_text()
-    return re.sub(r"//.*", "", text)
+    text = re.sub(r"//.*", "", text)
+    # Reserved numeric tags are not payload fields or dispatch entries.
+    return re.sub(r"(?m)^\s*reserved\s+[0-9, ]+;", "", text)
 
 
 schemas = {name: schema_text(name) for name in ("packet", "session", "relay", "control")}
@@ -118,7 +120,8 @@ for name, body in re.findall(r"message\s+(\w+)\s*\{([^{}]*)\}", schema):
     enc, dec = f"mesh_pb_write_{name}", f"mesh_pb_read_{name}"
     layouts.append((raw, raw, list(fields)))
     abi.append(f"struct {raw} {{")
-    rust.append(f"#[derive(Debug,Default)] pub struct {name}{params} {{")
+    derives = "Default" if name in ("PrivateAddress", "ContactKeys") else "Debug,Default"
+    rust.append(f"#[derive({derives})] pub struct {name}{params} {{")
     for key, (ct, _, rt) in fields.items():
         abi.append(f"    {ct} {key};")
         rust.append(f"    pub {key}: {rt},")

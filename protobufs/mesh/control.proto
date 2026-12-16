@@ -191,3 +191,17 @@ message Query {
     fixed64 id          = 4;
     bytes   target      = 5; // requested 48-byte client ID
 }
+
+// Out-of-band private share. Encode once with unpadded Base64url.
+// Version 1 content is the canonical serialization of ContactKeys.
+message PrivateAddress {
+    uint32 version = 1;
+    bytes  content = 2;
+}
+
+// Keep this pair confidential. The ML-KEM key is pinned for subsequent sessions.
+// Derive the NodeId from the signing key with mesh-user-id-v1.
+message ContactKeys {
+    bytes verification_key  = 1; // ML-DSA-65, 1952 bytes
+    bytes encapsulation_key = 2; // ML-KEM-768, 1184 bytes
+}

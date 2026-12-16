@@ -16,22 +16,20 @@ use crate::address::{DEFAULT_RELAY_HOSTS, DEFAULT_TCP_RELAY_HOSTS, InviteSecret,
 use crate::chunk::{
     DEFAULT_REASSEMBLY_SLOTS, MAX_MESSAGE_SIZE, MessageReassembler, record_wire_meta,
 };
+use crate::introduction::{self, Contact, Sealed};
 use crate::settings::{self, TcpRelay};
 use crate::store::DurableStore;
 use crate::{
-    CircuitId, DEFAULT_VERIFY_HORIZON, ENROLL_HELLO_SIZE, ENROLL_PART_SIZE, ENROLL_PUSH_SIZE,
-    ENROLL_REPLY_SIZE, EncodedPath, EnrollCookieBox, EnrollDatagramKind, Hub, LinkEvent,
-    MIN_VERIFY_HORIZON, MeshError, MonotonicClock, NodeId, PublicKey, RECORD_MAX_PLAINTEXT,
-    RELAY_BIND_REPORT_SIZE, RELAY_HELLO_SIZE, RelayDatagramKind, SigningSeed, UDP_CAP,
-    canonicalize_socket_addr, enroll_invite_check, enroll_key_check, enroll_probe_encode,
-    enroll_push_encode, enroll_reply_decode, enroll_reply_encode, random_bytes,
+    CircuitId, DEFAULT_VERIFY_HORIZON, ENROLL_HELLO_SIZE, EncodedPath, EnrollCookieBox,
+    EnrollDatagramKind, Hub, LinkEvent, MIN_VERIFY_HORIZON, MeshError, MonotonicClock, NodeId,
+    PublicKey, RECORD_MAX_PLAINTEXT, RELAY_BIND_REPORT_SIZE, RELAY_HELLO_SIZE, RelayDatagramKind,
+    SigningSeed, UDP_CAP, canonicalize_socket_addr, enroll_probe_encode, random_bytes,
     read_relay_tcp_frame, relay_bind_request_reports, relay_forward_unwrap, relay_forward_wrap,
     relay_hello_encode, relay_peers_decode, relay_peers_nonce, sys, write_relay_tcp_frame,
 };
 
 const MAX_DISCOVERED_CANDIDATES: usize = 16;
 const MAX_PENDING_INBOUND_ENROLLS: usize = 16;
-const MAX_ACTIVE_INVITES: usize = 64;
 const MAX_PEER_LAN_HINTS: usize = 8;
 const MAX_PEER_EXTRA_UDP_RELAYS: usize = 4;
 const MAX_PEER_EXTRA_TCP_RELAYS: usize = 2;
@@ -149,15 +147,10 @@ pub struct MeshServiceConfig {
     pub relay_hosts: Hosts,
     /// Resolve and include `DEFAULT_RELAY_HOSTS` / `DEFAULT_TCP_RELAY_HOSTS`.
     pub use_default_relays: bool,
-    /// Pre-pinned peers with full `1,952`-byte public keys.
+    /// Pre-pinned peers with verification and encapsulation keys.
     pub peers: Vec<PeerConfig>,
     /// Shareable `ncmesh://...` peer addresses/invites to resolve and connect dynamically.
     pub peer_addresses: Vec<MeshAddress>,
-    /// Self-certifying 48-byte `NodeId`s allowed to exchange public keys without an invite token.
-    pub allowed_peer_ids: Vec<NodeId>,
-    /// Open decentralized admission (`identity-v3` mode): accept any valid self-certifying `NodeId`
-    /// up to `max_peers`.
-    pub open_peers: bool,
     pub max_peers: usize,
     pub auto_connect: bool,
     pub auto_upgrade_direct: bool,
@@ -186,7 +179,6 @@ impl std::fmt::Debug for MeshServiceConfig {
             .field("tcp_relays", &self.tcp_relays)
             .field("relay_hosts", &self.relay_hosts)
             .field("use_default_relays", &self.use_default_relays)
-            .field("open_peers", &self.open_peers)
             .field("max_peers", &self.max_peers)
             .finish()
     }
@@ -224,8 +216,6 @@ impl MeshServiceConfig {
             relay_hosts: Hosts::default(),
             peers: Vec::new(),
             peer_addresses: Vec::new(),
-            allowed_peer_ids: Vec::new(),
-            open_peers: false,
             max_peers: 128,
             auto_connect: true,
             auto_upgrade_direct: true,
@@ -331,9 +321,8 @@ impl MeshHandle {
         rx.await.map_err(|_| MeshError::Rejected)
     }
 
-    /// Mints a time-bounded pairing invite (`ncmesh://...?invite=<token>`). When `single_use`
-    /// is true, the invite is burned only after the caller completes the 4-flight R1
-    /// ML-DSA-65 handshake (`PeerConnected`).
+    /// Activates this identity’s private address for a limited time. Earlier copies
+    /// become valid again. Single use ends when the caller authenticates.
     pub async fn create_invite(
         &self,
         ttl: Duration,
@@ -353,9 +342,8 @@ impl MeshHandle {
         rx.await.map_err(|_| MeshError::Rejected)?
     }
 
-    /// Dynamically connects to a shareable `ncmesh://` address or invite, learning any
-    /// out-of-list relays / LAN hints, exchanging `1,952`-byte ML-DSA-65 public keys
-    /// peer-to-peer (enrollment), and establishing an R1 session.
+    /// Pair through an encrypted introduction or reconnect by a saved peer's ID.
+    /// The address can also supply direct and relay endpoints.
     pub async fn connect_address(&self, address: MeshAddress) -> Result<NodeId, MeshError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -512,12 +500,12 @@ struct DiscoveredCandidate {
 
 struct ActiveInvite {
     id: u64,
-    secret: InviteSecret,
     expires_ms: u64,
     single_use: bool,
 }
 
 struct OutboundEnroll {
+    sealed: Option<Box<Sealed>>,
     target_id: NodeId,
     name: Option<String>,
     invite: Option<InviteSecret>,
@@ -526,8 +514,7 @@ struct OutboundEnroll {
     extra_tcp_relays: Vec<SocketAddr>,
     candidates: Vec<DiscoveredCandidate>,
     nonce: [u8; sys::MESH_ENROLL_NONCE_SIZE],
-    have_part: [bool; 2],
-    pk_buf: [u8; sys::MESH_PK_SIZE],
+
     last_probe_ms: u64,
     attempt_step: usize,
 }
@@ -535,10 +522,9 @@ struct OutboundEnroll {
 struct InboundEnrollPartial {
     sender_id: NodeId,
     nonce: [u8; sys::MESH_ENROLL_NONCE_SIZE],
-    has_invite: bool,
-    invite_tag: [u8; sys::MESH_HASH_SIZE],
-    have_part: [bool; 2],
-    pk_buf: [u8; sys::MESH_PK_SIZE],
+    invite_id: Option<u64>,
+    have_part: [bool; sys::MESH_INTRO_PARTS],
+    buf: Box<Sealed>,
     created_ms: u64,
 }
 
@@ -1327,7 +1313,8 @@ pub struct MeshService {
     hub: Hub,
     seed: SigningSeed,
     enroll_cookies: EnrollCookieBox,
-    active_invites: Vec<ActiveInvite>,
+    contact_key: InviteSecret,
+    active_invite: Option<ActiveInvite>,
     next_invite_id: u64,
     outbound_enrolls: HashMap<NodeId, OutboundEnroll>,
     inbound_enrolls: Vec<InboundEnrollPartial>,
@@ -1639,7 +1626,8 @@ impl MeshService {
             hub,
             seed,
             enroll_cookies,
-            active_invites: Vec::new(),
+            contact_key: InviteSecret::from_contact(Contact::new(local_pk)),
+            active_invite: None,
             next_invite_id: 1,
             outbound_enrolls: HashMap::new(),
             inbound_enrolls: Vec::new(),
@@ -1664,7 +1652,8 @@ impl MeshService {
             svc.ensure_peer_tcp_connector(tr);
         }
         for addr in initial_addresses {
-            let _ = svc.register_target_address(addr, now_init);
+            svc.register_target_address(addr, now_init)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         }
 
         Ok((handle, event_rx, svc))
@@ -1855,10 +1844,31 @@ impl MeshService {
 
     fn register_target_address(
         &mut self,
-        addr: MeshAddress,
+        mut addr: MeshAddress,
         now: u64,
     ) -> Result<NodeId, MeshError> {
         let target_id = addr.node_id;
+        if let Some(&idx) = self.peer_by_id.get(&target_id) {
+            let peer = &self.peers[idx];
+            if addr.invite.is_none() && peer.durable_committed {
+                addr.invite = Some(InviteSecret::from_contact(Contact::new(peer.peer_pk)));
+            }
+            if addr
+                .invite
+                .as_ref()
+                .is_some_and(|i| i.1.verification != peer.peer_pk)
+            {
+                return Err(MeshError::Rejected);
+            }
+        }
+        let Some(contact) = &addr.invite else {
+            return Err(MeshError::InvalidArgument(
+                "first pairing requires a private address with both public keys",
+            ));
+        };
+        if contact.1.verification.node_id() != target_id {
+            return Err(MeshError::Rejected);
+        }
         if target_id == NodeId::ZERO || target_id == self.hub.local_node_id() {
             return Err(MeshError::InvalidArgument(
                 "cannot connect to zero or own NodeId",
@@ -1928,8 +1938,6 @@ impl MeshService {
             if !refresh && self.peers[idx].durable_committed {
                 return Ok(target_id);
             }
-        } else if addr.invite.is_none() && !self.config.allowed_peer_ids.contains(&target_id) {
-            self.config.allowed_peer_ids.push(target_id);
         }
 
         let mut nonce = [0u8; sys::MESH_ENROLL_NONCE_SIZE];
@@ -1944,6 +1952,7 @@ impl MeshService {
                 .outbound_enrolls
                 .entry(target_id)
                 .or_insert_with(|| OutboundEnroll {
+                    sealed: None,
                     target_id,
                     name: addr.name.clone(),
                     invite: addr.invite.clone(),
@@ -1952,12 +1961,14 @@ impl MeshService {
                     extra_tcp_relays: Vec::new(),
                     candidates: Vec::new(),
                     nonce,
-                    have_part: [false, false],
-                    pk_buf: [0u8; sys::MESH_PK_SIZE],
+
                     last_probe_ms: 0,
                     attempt_step: 0,
                 });
             if addr.invite.is_some() {
+                entry.sealed = None;
+                entry.nonce = nonce;
+
                 entry.invite = addr.invite;
             }
             if entry.name.is_none() && addr.name.is_some() {
@@ -2488,6 +2499,7 @@ impl MeshService {
                 self.outbound_enrolls
                     .entry(removed.peer_id)
                     .or_insert(OutboundEnroll {
+                        sealed: None,
                         target_id: removed.peer_id,
                         name: removed.raw_name,
                         invite: removed.pending_outbound_invite,
@@ -2496,8 +2508,7 @@ impl MeshService {
                         extra_tcp_relays: removed.extra_tcp_relays,
                         candidates: removed.candidates,
                         nonce,
-                        have_part: [false; 2],
-                        pk_buf: [0; sys::MESH_PK_SIZE],
+
                         last_probe_ms: 0,
                         attempt_step: 0,
                     });
@@ -2506,8 +2517,18 @@ impl MeshService {
         self.gc_unused_dynamic_tcp_connectors();
     }
 
+    fn expire_invite(&mut self, now: u64) {
+        if self
+            .active_invite
+            .as_ref()
+            .is_some_and(|inv| now >= inv.expires_ms)
+        {
+            self.active_invite = None;
+        }
+    }
+
     fn reap_expired_provisional_peers(&mut self, now: u64) {
-        self.active_invites.retain(|inv| now < inv.expires_ms);
+        self.expire_invite(now);
         let mut idx = self.peers.len();
         while idx > 0 {
             idx -= 1;
@@ -2517,9 +2538,11 @@ impl MeshService {
             }
             let ttl_expired = now.saturating_sub(self.peers[idx].provisional_created_ms)
                 > PROVISIONAL_PEER_TTL_MS;
-            let invite_dead = self.peers[idx]
-                .pending_invite_id
-                .is_some_and(|inv_id| !self.active_invites.iter().any(|inv| inv.id == inv_id));
+            let invite_dead = self.peers[idx].pending_invite_id.is_some_and(|inv_id| {
+                self.active_invite
+                    .as_ref()
+                    .is_none_or(|inv| inv.id != inv_id)
+            });
             if !ttl_expired && !invite_dead {
                 continue;
             }
@@ -2683,36 +2706,55 @@ impl MeshService {
                 let Some(target_id) = crate::enrollment_peer(datagram) else {
                     return;
                 };
-                let Some(out_e) = self.outbound_enrolls.get(&target_id) else {
+                let Some(out_e) = self.outbound_enrolls.get_mut(&target_id) else {
                     return;
                 };
-                let mut push0 = [0u8; ENROLL_PUSH_SIZE];
-                let mut push1 = [0u8; ENROLL_PUSH_SIZE];
-                if enroll_push_encode(
-                    0,
-                    datagram,
-                    &local_id,
-                    &target_id,
-                    &out_e.nonce,
-                    &self.local_pk,
-                    out_e.invite.as_ref(),
-                    &mut push0,
-                )
-                .is_ok()
-                    && enroll_push_encode(
-                        1,
+                if let Some(secret) = &out_e.invite {
+                    let contact = &secret.1;
+                    if out_e.sealed.is_none() {
+                        let Ok(sealed) = contact.seal(&self.local_pk, &out_e.nonce) else {
+                            return;
+                        };
+                        out_e.sealed = Some(sealed);
+                    }
+                    let Ok(packets) = introduction::pushes(
                         datagram,
                         &local_id,
                         &target_id,
                         &out_e.nonce,
-                        &self.local_pk,
-                        out_e.invite.as_ref(),
-                        &mut push1,
-                    )
-                    .is_ok()
-                {
-                    self.send_on_path(&push0, in_path).await;
-                    self.send_on_path(&push1, in_path).await;
+                        out_e.sealed.as_ref().unwrap(),
+                        secret.as_bytes(),
+                    ) else {
+                        return;
+                    };
+                    let pk = contact.verification;
+                    // Keep the dial intent for retries until the signed handshake completes.
+                    let Ok(idx) = self.install_dynamic_peer(
+                        pk,
+                        None,
+                        false,
+                        None,
+                        false,
+                        None,
+                        Some((*in_path, now)),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        now,
+                    ) else {
+                        return;
+                    };
+                    // A saved peer can move to another port too. Promote the
+                    // temporary path only after the handshake confirms it.
+                    if !self.hub.link_is_connected(idx).unwrap_or(false) {
+                        self.peers[idx].enroll_bootstrap_path = Some((*in_path, now));
+                    }
+                    for packet in packets {
+                        self.send_on_path(&packet, in_path).await;
+                    }
+                    self.drive_connects_and_upgrades(now).await;
+                    self.poll_all_peers(now).await;
                 }
             }
             EnrollDatagramKind::Push => {
@@ -2728,33 +2770,27 @@ impl MeshService {
                 if !already_known && self.peers.len() >= self.config.max_peers {
                     return;
                 }
-                let mut matched_invite_id = None;
-                let admitted = if already_known
-                    || self.config.allowed_peer_ids.contains(&verified.sender_id)
-                {
-                    true
-                } else if verified.has_invite {
-                    if let Some(inv) = self.active_invites.iter().find(|inv| {
-                        enroll_invite_check(
-                            &inv.secret,
-                            &verified.nonce,
-                            &verified.sender_id,
-                            &local_id,
-                            &verified.invite_tag,
-                        )
-                    }) {
-                        matched_invite_id = Some(inv.id);
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    self.config.open_peers
-                };
-                if !admitted {
+                if !introduction::authenticates(&verified, &local_id, self.contact_key.as_bytes()) {
                     return;
                 }
-
+                let saved = self
+                    .peer_by_id
+                    .get(&verified.sender_id)
+                    .is_some_and(|&idx| self.peers[idx].durable_committed);
+                let matched_invite_id = if saved {
+                    None
+                } else {
+                    let Some(inv) = self
+                        .active_invite
+                        .as_ref()
+                        .filter(|inv| now < inv.expires_ms)
+                    else {
+                        return;
+                    };
+                    Some(inv.id)
+                };
+                let part = usize::from(verified.part);
+                let part_size = sys::MESH_INTRO_PART_SIZE;
                 let pos = self
                     .inbound_enrolls
                     .iter()
@@ -2768,10 +2804,9 @@ impl MeshService {
                         self.inbound_enrolls.push(InboundEnrollPartial {
                             sender_id: verified.sender_id,
                             nonce: verified.nonce,
-                            has_invite: verified.has_invite,
-                            invite_tag: verified.invite_tag,
-                            have_part: [false, false],
-                            pk_buf: [0u8; sys::MESH_PK_SIZE],
+                            invite_id: matched_invite_id,
+                            have_part: [false; sys::MESH_INTRO_PARTS],
+                            buf: Box::new([0; sys::MESH_INTRO_SIZE]),
                             created_ms: now,
                         });
                         self.inbound_enrolls.len() - 1
@@ -2779,31 +2814,35 @@ impl MeshService {
                 };
 
                 let entry = &mut self.inbound_enrolls[slot_idx];
-                if entry.has_invite != verified.has_invite
-                    || entry.invite_tag != verified.invite_tag
-                {
-                    self.inbound_enrolls.swap_remove(slot_idx);
+                if entry.invite_id != matched_invite_id {
                     return;
                 }
-                let p_idx = usize::from(verified.part);
-                let off = p_idx * ENROLL_PART_SIZE;
-                entry.pk_buf[off..off + ENROLL_PART_SIZE].copy_from_slice(&verified.pk_part);
-                entry.have_part[p_idx] = true;
-
-                if entry.have_part[0] && entry.have_part[1] {
+                let off = part * part_size;
+                entry.buf[off..off + part_size].copy_from_slice(&verified.chunk);
+                entry.have_part[part] = true;
+                if entry.have_part.iter().all(|v| *v) {
                     let completed = self.inbound_enrolls.swap_remove(slot_idx);
-                    let Ok(peer_pk) =
-                        enroll_key_check(&completed.pk_buf, &completed.sender_id, &local_id)
-                    else {
+                    let Ok(keys) = self.seed.encryption() else {
                         return;
                     };
-
+                    let Ok(peer_pk) = introduction::open(
+                        &keys.dk,
+                        &completed.nonce,
+                        &completed.sender_id,
+                        &local_id,
+                        &completed.buf,
+                    ) else {
+                        return;
+                    };
                     // P1-2: Never mutate a known peer's route table (`candidates`, `lan_candidates`,
                     // `static_direct`) on unauthenticated enrollment PUSH! Keep `in_path` purely as
-                    // a temporary `enroll_bootstrap_path` until 4-flight R1 proves private-key ownership.
+                    // a temporary `enroll_bootstrap_path` until the signed handshake proves private-key ownership.
                     let ready = if let Some(&existing_idx) =
                         self.peer_by_id.get(&completed.sender_id)
                     {
+                        if self.peers[existing_idx].peer_pk != peer_pk {
+                            return;
+                        }
                         if !self.hub.link_is_connected(existing_idx).unwrap_or(false) {
                             self.peers[existing_idx].enroll_bootstrap_path = Some((*in_path, now));
                         }
@@ -2827,109 +2866,9 @@ impl MeshService {
                     };
 
                     if ready {
-                        let mut rep0 = [0u8; ENROLL_REPLY_SIZE];
-                        let mut rep1 = [0u8; ENROLL_REPLY_SIZE];
-                        if enroll_reply_encode(
-                            0,
-                            &completed.nonce,
-                            &local_id,
-                            &completed.sender_id,
-                            &self.local_pk,
-                            &mut rep0,
-                        )
-                        .is_ok()
-                            && enroll_reply_encode(
-                                1,
-                                &completed.nonce,
-                                &local_id,
-                                &completed.sender_id,
-                                &self.local_pk,
-                                &mut rep1,
-                            )
-                            .is_ok()
-                        {
-                            self.send_on_path(&rep0, in_path).await;
-                            self.send_on_path(&rep1, in_path).await;
-                        }
                         self.drive_connects_and_upgrades(now).await;
                         self.poll_all_peers(now).await;
                     }
-                }
-            }
-            EnrollDatagramKind::Reply => {
-                if datagram.len() != ENROLL_REPLY_SIZE {
-                    return;
-                }
-                let Some(sender_id) = crate::enrollment_peer(datagram) else {
-                    return;
-                };
-                let Some(out_e) = self.outbound_enrolls.get_mut(&sender_id) else {
-                    return;
-                };
-                let Ok((part, pk_part)) =
-                    enroll_reply_decode(datagram, &out_e.nonce, &sender_id, &local_id)
-                else {
-                    return;
-                };
-                let p_idx = usize::from(part);
-                let off = p_idx * ENROLL_PART_SIZE;
-                out_e.pk_buf[off..off + ENROLL_PART_SIZE].copy_from_slice(&pk_part);
-                out_e.have_part[p_idx] = true;
-
-                if out_e.have_part[0] && out_e.have_part[1] {
-                    // Only the assembly belongs to this attempt. Keep the dial intent,
-                    // invite and connector references until a peer can take them over.
-                    out_e.have_part = [false; 2];
-                    let Ok(peer_pk) = enroll_key_check(&out_e.pk_buf, &sender_id, &local_id) else {
-                        let mut nonce = [0; sys::MESH_ENROLL_NONCE_SIZE];
-                        if random_bytes(&mut nonce).is_ok()
-                            && nonce != [0; sys::MESH_ENROLL_NONCE_SIZE]
-                        {
-                            out_e.nonce = nonce;
-                        }
-                        return;
-                    };
-                    if let Some(&idx) = self.peer_by_id.get(&sender_id) {
-                        if !self.hub.link_is_connected(idx).unwrap_or(false) {
-                            self.peers[idx].enroll_bootstrap_path = Some((*in_path, now));
-                        }
-                        self.attach_outbound_intent(idx);
-                        return;
-                    }
-                    // P1-2: Outbound enrollment REPLY only proves public-key hash (`SHA-384`), not
-                    // private-key possession. Keep the peer provisional (`durable_committed = false`)
-                    // and `in_path` temporary until 4-flight R1 `LinkEvent::Connected` succeeds.
-                    let name = out_e.name.clone();
-                    let invite = out_e.invite.clone();
-                    let direct = out_e.direct_addrs.clone();
-                    let udp = out_e.extra_relays.clone();
-                    let tcp = out_e.extra_tcp_relays.clone();
-                    let candidates = out_e.candidates.clone();
-                    if self
-                        .install_dynamic_peer(
-                            peer_pk,
-                            name,
-                            false,
-                            None,
-                            true,
-                            invite,
-                            Some((*in_path, now)),
-                            direct,
-                            udp,
-                            tcp,
-                            candidates,
-                            now,
-                        )
-                        .is_err()
-                    {
-                        return;
-                    }
-                    let completed = self.outbound_enrolls.remove(&sender_id).unwrap();
-                    for tr in completed.extra_tcp_relays {
-                        self.ensure_peer_tcp_connector(tr);
-                    }
-                    self.drive_connects_and_upgrades(now).await;
-                    self.poll_all_peers(now).await;
                 }
             }
         }
@@ -3563,9 +3502,12 @@ impl MeshService {
         in_path: &EncodedPath,
         now: u64,
     ) -> Result<(), MeshError> {
-        self.active_invites.retain(|inv| now < inv.expires_ms);
+        self.expire_invite(now);
         if let Some(inv_id) = self.peers[idx].pending_invite_id
-            && !self.active_invites.iter().any(|inv| inv.id == inv_id)
+            && self
+                .active_invite
+                .as_ref()
+                .is_none_or(|inv| inv.id != inv_id)
         {
             return Err(MeshError::Rejected);
         }
@@ -3597,10 +3539,12 @@ impl MeshService {
         }
 
         if let Some(inv_id) = self.peers[idx].pending_invite_id.take()
-            && let Some(pos) = self.active_invites.iter().position(|inv| inv.id == inv_id)
-            && self.active_invites[pos].single_use
+            && self
+                .active_invite
+                .as_ref()
+                .is_some_and(|inv| inv.id == inv_id && inv.single_use)
         {
-            self.active_invites.swap_remove(pos);
+            self.active_invite = None;
         }
         Ok(())
     }
@@ -4053,18 +3997,19 @@ impl MeshService {
                 include_relays,
                 resp,
             } => {
-                self.active_invites.retain(|inv| now < inv.expires_ms);
+                self.expire_invite(now);
                 let res = (|| -> Result<MeshAddress, MeshError> {
-                    if self.active_invites.len() >= MAX_ACTIVE_INVITES {
-                        self.active_invites.remove(0);
+                    if self.active_invite.is_some() {
+                        return Err(MeshError::InvalidArgument(
+                            "the private address is already active",
+                        ));
                     }
-                    let secret = InviteSecret::generate()?;
+                    let secret = self.contact_key.clone();
                     let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(300_000).max(1_000);
                     let id = self.next_invite_id;
                     self.next_invite_id = self.next_invite_id.saturating_add(1);
-                    self.active_invites.push(ActiveInvite {
+                    self.active_invite = Some(ActiveInvite {
                         id,
-                        secret: secret.clone(),
                         expires_ms: now.saturating_add(ttl_ms),
                         single_use,
                     });
@@ -4257,6 +4202,20 @@ impl MeshService {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn unknown_id_does_not_create_enrollment_or_peer_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
+        let id = test_contact().node_id;
+        assert!(
+            svc.register_target_address(MeshAddress::new(id), 10)
+                .is_err()
+        );
+        assert!(svc.outbound_enrolls.is_empty());
+        assert!(svc.peers.is_empty());
+    }
+
     #[test]
     fn only_unanswered_active_tcp_relays_need_probes() {
         let health = TcpHealth::default();
@@ -4359,13 +4318,16 @@ mod tests {
             MeshService::start(config("first")).await.unwrap();
         let (second, mut second_events, second_job) =
             MeshService::start(config("second")).await.unwrap();
-        let mut cfg = config("hub");
-        cfg.allowed_peer_ids = vec![first.local_node_id(), second.local_node_id()];
+        let cfg = config("hub");
         let (hub, mut events, mut service) = MeshService::prepare(cfg).await.unwrap();
         let (tx, mut observer) = mpsc::channel(1);
         service.peer_tx = Some(tx);
         let job = tokio::spawn(service.run_loop());
-        let address = MeshAddress::new(hub.local_node_id()).with_direct_addrs([hub.local_addr()]);
+        let address = hub
+            .create_invite(Duration::from_secs(60), false, false)
+            .await
+            .unwrap()
+            .with_direct_addrs([hub.local_addr()]);
         tokio::time::timeout(Duration::from_secs(8), async {
             for (peer, source) in [(&first, &mut first_events), (&second, &mut second_events)] {
                 peer.connect_address(address.clone()).await.unwrap();
@@ -4497,7 +4459,7 @@ mod tests {
         let first_addr = first.local_addr().unwrap();
         let second_addr = second.local_addr().unwrap();
         cfg.relays.push(first_addr);
-        cfg.peer_addresses.push(MeshAddress::new(NodeId([7; 48])));
+        cfg.peer_addresses.push(test_contact());
         let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
         svc.maybe_refresh_discovery(0).await;
         let original = *svc.pending_queries.keys().next().unwrap();
@@ -4520,8 +4482,9 @@ mod tests {
         let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
         let addr = relay.local_addr().unwrap();
         cfg.relays.push(addr);
-        let target = NodeId([7; 48]);
-        cfg.peer_addresses.push(MeshAddress::new(target));
+        let address = test_contact();
+        let target = address.node_id;
+        cfg.peer_addresses.push(address);
         let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
         let ep = RelayEndpointKey {
             addr,
@@ -4558,12 +4521,9 @@ mod tests {
         let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = relay.local_addr().unwrap();
         cfg.relays.push(addr);
-        let target = SigningSeed::generate()
-            .unwrap()
-            .public_key()
-            .unwrap()
-            .node_id();
-        cfg.peer_addresses.push(MeshAddress::new(target));
+        let address = test_contact();
+        let target = address.node_id;
+        cfg.peer_addresses.push(address);
         let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
         for now in [0, 400, 800] {
             svc.maybe_refresh_discovery(now).await;
@@ -4602,10 +4562,12 @@ mod tests {
             &["two.test:62".into()],
         )
         .unwrap();
-        let target = NodeId([7; 48]);
+        let address = test_contact();
+        let target = address.node_id;
         cfg.peer_addresses.push(
             MeshAddress::parse(&format!(
-                "ncmesh://{target}?direct=node.test:63&relay=peer.test:64"
+                "{}?direct=node.test:63&relay=peer.test:64",
+                address.to_uri()
             ))
             .unwrap(),
         );
@@ -4896,8 +4858,83 @@ mod tests {
         ));
     }
 
+    fn test_contact() -> MeshAddress {
+        let pk = SigningSeed::generate().unwrap().public_key().unwrap();
+        MeshAddress::new(pk.node_id()).with_invite(InviteSecret::from_contact(Contact::new(pk)))
+    }
+
+    fn test_cookie(
+        svc: &MeshService,
+        target: NodeId,
+        path: &EncodedPath,
+    ) -> [u8; ENROLL_HELLO_SIZE] {
+        let mut probe = [0; ENROLL_HELLO_SIZE];
+        let mut cookie = [0; ENROLL_HELLO_SIZE];
+        enroll_probe_encode(
+            &svc.outbound_enrolls[&target].nonce,
+            &svc.hub.local_node_id(),
+            &target,
+            &mut probe,
+        );
+        EnrollCookieBox::new()
+            .unwrap()
+            .issue_cookie(&probe, &target, path, 100, &mut cookie)
+            .unwrap();
+        cookie
+    }
+
     #[tokio::test]
-    async fn enrollment_retries_after_invalid_assembly_and_full_capacity() {
+    async fn sealed_enrollment_retries_after_inconsistent_fragments() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
+        let sender = SigningSeed::derive_from_root(&[7; 32])
+            .public_key()
+            .unwrap();
+        let target = svc.hub.local_node_id();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let path = svc.encode_path(socket.local_addr().unwrap(), &[]).unwrap();
+        let mut probe = [0; ENROLL_HELLO_SIZE];
+        let mut cookie = [0; ENROLL_HELLO_SIZE];
+        let nonce = [4; sys::MESH_ENROLL_NONCE_SIZE];
+        enroll_probe_encode(&nonce, &sender.node_id(), &target, &mut probe);
+        svc.enroll_cookies
+            .issue_cookie(&probe, &target, &path, 100, &mut cookie)
+            .unwrap();
+        svc.active_invite = Some(ActiveInvite {
+            id: 1,
+            expires_ms: 1000,
+            single_use: true,
+        });
+        let packets = svc
+            .contact_key
+            .introduction(&cookie, &nonce, &sender)
+            .unwrap();
+        let mut mixed = svc
+            .contact_key
+            .introduction(&cookie, &nonce, &sender)
+            .unwrap();
+        // Both sets have valid fragment tags. Only a consistent set can open.
+        mixed[0] = packets[0];
+        for packet in &mixed {
+            svc.handle_enroll_packet(packet, &path, EnrollDatagramKind::Push, 101)
+                .await;
+        }
+        assert!(svc.inbound_enrolls.is_empty());
+        assert!(svc.peers.is_empty());
+        assert!(svc.active_invite.is_some());
+        for packet in packets.iter().rev() {
+            svc.handle_enroll_packet(packet, &path, EnrollDatagramKind::Push, 102)
+                .await;
+        }
+        assert_eq!(svc.peers.len(), 1);
+        assert!(svc.peers[0].peer_pk == sender);
+        assert!(!svc.peers[0].durable_committed);
+        assert!(svc.active_invite.is_some());
+    }
+
+    #[tokio::test]
+    async fn enrollment_retries_after_invalid_cookie_and_full_capacity() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
         cfg.max_peers = 1;
@@ -4906,90 +4943,38 @@ mod tests {
             name: None,
             direct_addr: None,
         });
-        let target = SigningSeed::generate().unwrap().public_key().unwrap();
-        let id = target.node_id();
+        let addr = test_contact();
+        let id = addr.node_id;
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let remote = socket.local_addr().unwrap();
-        let addr = MeshAddress::new(id).with_direct_addrs([remote]);
-        cfg.peer_addresses = vec![addr];
-        let (_handle, _events, mut service) = MeshService::prepare(cfg).await.unwrap();
-        let path = service.encode_path(remote, &[]).unwrap();
-        let nonce = service.outbound_enrolls[&id].nonce;
-        let other = SigningSeed::generate().unwrap().public_key().unwrap();
-        // Model an assembly left over from a failed attempt.
-        let entry = service.outbound_enrolls.get_mut(&id).unwrap();
-        entry.have_part[0] = true;
-        entry.pk_buf[..ENROLL_PART_SIZE].copy_from_slice(&other.as_bytes()[..ENROLL_PART_SIZE]);
-        for (attempt, parts) in [&[1][..], &[0, 1], &[1, 0]].into_iter().enumerate() {
-            let current_nonce = service.outbound_enrolls[&id].nonce;
-            if attempt > 0 {
-                assert_ne!(current_nonce, nonce);
-            }
-            for &part in parts {
-                let mut datagram = [0; ENROLL_REPLY_SIZE];
-                enroll_reply_encode(
-                    part,
-                    &current_nonce,
-                    &id,
-                    &service.hub.local_node_id(),
-                    &target,
-                    &mut datagram,
-                )
-                .unwrap();
-                service
-                    .handle_enroll_packet(&datagram, &path, EnrollDatagramKind::Reply, 100)
-                    .await;
-            }
-            if attempt < 2 {
-                assert_eq!(service.outbound_enrolls[&id].have_part, [false; 2]);
-                assert!(!service.peer_by_id.contains_key(&id));
-            }
-            if attempt == 1 {
-                service.remove_peer_slot(0);
-            }
-        }
-        assert!(service.peer_by_id.contains_key(&id));
-        assert!(service.outbound_enrolls.is_empty());
-        assert!(!service.peers[0].durable_committed);
-
-        // A failed save uses the same removal path as an expired slot.
-        service.remove_peer_slot(0);
-        assert!(service.outbound_enrolls.contains_key(&id));
-        service
-            .install_dynamic_peer(
-                target,
-                None,
-                false,
-                None,
-                false,
-                None,
-                None,
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                200,
-            )
-            .unwrap();
-        let nonce = service.outbound_enrolls[&id].nonce;
-        for part in 0..=1 {
-            let mut datagram = [0; ENROLL_REPLY_SIZE];
-            enroll_reply_encode(
-                part,
-                &nonce,
-                &id,
-                &service.hub.local_node_id(),
-                &target,
-                &mut datagram,
-            )
-            .unwrap();
-            service
-                .handle_enroll_packet(&datagram, &path, EnrollDatagramKind::Reply, 300)
-                .await;
-        }
-        assert!(service.peers[0].requeue_outbound_on_expiry);
-        service.reap_expired_provisional_peers(300 + PROVISIONAL_PEER_TTL_MS);
-        assert_eq!(service.outbound_enrolls[&id].direct_addrs, vec![remote]);
+        cfg.peer_addresses = vec![addr.with_direct_addrs([remote])];
+        let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
+        let path = svc.encode_path(remote, &[]).unwrap();
+        let cookie = test_cookie(&svc, id, &path);
+        svc.handle_enroll_packet(&cookie, &path, EnrollDatagramKind::Cookie, 100)
+            .await;
+        assert!(!svc.peer_by_id.contains_key(&id));
+        let sealed = svc.outbound_enrolls[&id].sealed.clone().unwrap();
+        svc.remove_peer_slot(0);
+        svc.handle_enroll_packet(
+            &[0; ENROLL_HELLO_SIZE],
+            &path,
+            EnrollDatagramKind::Cookie,
+            101,
+        )
+        .await;
+        assert!(svc.peers.is_empty());
+        svc.handle_enroll_packet(&cookie, &path, EnrollDatagramKind::Cookie, 102)
+            .await;
+        assert!(svc.peer_by_id.contains_key(&id));
+        assert!(!svc.peers[0].durable_committed);
+        assert!(svc.outbound_enrolls[&id].sealed.as_ref().unwrap() == &sealed);
+        svc.remove_peer_slot(0);
+        assert!(svc.outbound_enrolls.contains_key(&id));
+        assert!(
+            svc.register_target_address(MeshAddress::new(id), 103)
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -5001,7 +4986,7 @@ mod tests {
         let direct = socket.local_addr().unwrap();
         let target = SigningSeed::generate().unwrap().public_key().unwrap();
         let id = target.node_id();
-        let invite = InviteSecret::generate().unwrap();
+        let invite = InviteSecret::from_contact(Contact::new(target));
         let mut cfg = MeshServiceConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
         cfg.peer_addresses.push(
             MeshAddress::new(id)
@@ -5012,7 +4997,7 @@ mod tests {
         let (_, _, mut svc) = MeshService::prepare(cfg).await.unwrap();
         let connector = svc.tcp_connectors[&tcp].task.id();
         let path = svc.encode_path(direct, &[]).unwrap();
-        let destination = dir.path().join("peers").join(format!("{id}.pub"));
+        let destination = dir.path().join("peers").join(format!("{id}.contact"));
         // A directory at the destination makes publication fail even as root.
         std::fs::create_dir(&destination).unwrap();
         let mut previous = None;
@@ -5020,20 +5005,9 @@ mod tests {
             let nonce = svc.outbound_enrolls[&id].nonce;
             assert_ne!(previous, Some(nonce));
             previous = Some(nonce);
-            for part in 0..=1 {
-                let mut packet = [0; ENROLL_REPLY_SIZE];
-                enroll_reply_encode(
-                    part,
-                    &nonce,
-                    &id,
-                    &svc.hub.local_node_id(),
-                    &target,
-                    &mut packet,
-                )
-                .unwrap();
-                svc.handle_enroll_packet(&packet, &path, EnrollDatagramKind::Reply, 100)
-                    .await;
-            }
+            let cookie = test_cookie(&svc, id, &path);
+            svc.handle_enroll_packet(&cookie, &path, EnrollDatagramKind::Cookie, 100)
+                .await;
             let idx = svc.peer_by_id[&id];
             assert!(!svc.peers[idx].durable_committed);
             let result = svc.commit_peer_if_provisional(idx, &path, 101).await;

@@ -3367,7 +3367,7 @@ mod routing_tests {
             .enumerate()
             .map(|(i, &addr)| {
                 FederationEngine::new(
-                    SigningSeed::from_bytes([i as u8; 32]),
+                    SigningSeed::derive_from_root(&[i as u8; 32]),
                     Some(addr),
                     None,
                     &addresses[i.saturating_sub(1)..i],

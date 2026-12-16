@@ -62,19 +62,9 @@ static CLIENTS: LazyLock<Mutex<HashMap<u64, Arc<ClientContext>>>> =
 static LOCAL_RELAYS: LazyLock<Mutex<HashMap<u64, LocalRelayEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn redact_uri_for_diag(uri: &str) -> String {
-    let trimmed = uri.trim();
-    let (before_frag, frag_opt) = match trimmed.split_once('#') {
-        Some((b, f)) => (b, Some(f)),
-        None => (trimmed, None),
-    };
-    let Some((base, _query)) = before_frag.split_once('?') else {
-        return trimmed.to_string();
-    };
-    match frag_opt {
-        Some(f) => format!("{base}?<redacted>#{f}"),
-        None => format!("{base}?<redacted>"),
-    }
+// A private share occupies the URI authority. Redact the entire input.
+fn redact_uri_for_diag(_: &str) -> &'static str {
+    "ncmesh://<redacted>?<redacted>"
 }
 
 #[derive(Serialize)]
@@ -160,7 +150,7 @@ struct DeriveFromPkArgs {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StartClientConfig {
     state_dir: String,
     seed_dir: Option<String>,
@@ -172,10 +162,6 @@ struct StartClientConfig {
     tcp_relays: Vec<String>,
     #[serde(default)]
     use_default_relays: bool,
-    #[serde(default)]
-    allow_ids: Vec<String>,
-    #[serde(default)]
-    open_peers: bool,
     max_peers: Option<usize>,
     auto_upgrade_direct: Option<bool>,
     #[serde(default)]
@@ -477,15 +463,6 @@ unsafe extern "C" fn napi_start_client_json(env: napi_env, info: napi_callback_i
             let listen_addr: SocketAddr = listen_str
                 .parse()
                 .map_err(|e| format!("invalid listen SocketAddr {listen_str:?}: {e}"))?;
-            let mut allow_ids = Vec::with_capacity(cfg.allow_ids.len());
-            for raw_id in &cfg.allow_ids {
-                let id = NodeId::from_b64url_or_hex(raw_id)
-                    .map_err(|e| format!("invalid allowIds entry {raw_id:?}: {e}"))?;
-                if !allow_ids.contains(&id) {
-                    allow_ids.push(id);
-                }
-            }
-
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -502,8 +479,6 @@ unsafe extern "C" fn napi_start_client_json(env: napi_env, info: napi_callback_i
                 .set_relays(&cfg.relays, &cfg.tcp_relays)
                 .map_err(|e| e.to_string())?;
             svc_cfg.use_default_relays = cfg.use_default_relays;
-            svc_cfg.allowed_peer_ids = allow_ids;
-            svc_cfg.open_peers = cfg.open_peers;
             if let Some(mp) = cfg.max_peers {
                 svc_cfg.max_peers = mp.max(1);
             }
@@ -653,7 +628,7 @@ unsafe extern "C" fn napi_open_tunnel_json(env: napi_env, info: napi_callback_in
                 ctx.mux
                     .wait_peer_connected(target_id, timeout)
                     .await
-                    .map_err(|e| format!("timed out establishing R1 session to {label}: {e}"))?;
+                    .map_err(|e| format!("timed out establishing session to {label}: {e}"))?;
             }
 
             {

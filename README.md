@@ -1,8 +1,9 @@
 # ncmesh
 
 ncmesh connects Rust, Python, Node.js and Go applications over encrypted
-peer-to-peer links. Each peer has a stable identity and a shareable
-`ncmesh://` address.
+peer-to-peer links. A public `ncmesh://` ID locates a peer. To pair for the
+first time, send a private two-key address through a trusted channel.
+Paired peers can reconnect by ID.
 
 | Language | API | What you can build |
 | --- | --- | --- |

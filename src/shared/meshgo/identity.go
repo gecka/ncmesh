@@ -1,10 +1,11 @@
 // Package ncmesh implements encrypted peer-to-peer streams over UDP and relays.
-// It uses the R1 wire protocol without a C runtime or an external daemon.
+// It uses the R2 wire protocol without a C runtime or an external daemon.
 package ncmesh
 
 import (
 	"bytes"
 	"crypto/hmac"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha512"
 	"encoding/base64"
@@ -44,7 +45,7 @@ func random(n int) []byte        { b := make([]byte, n); rand.Read(b); return b 
 func hash(data []byte) []byte    { x := sha512.Sum384(data); return x[:] }
 func mac(key, msg []byte) []byte { h := hmac.New(sha512.New384, key); h.Write(msg); return h.Sum(nil) }
 
-// tuple is the R1 transcript encoding E, independent of the protobuf wire format.
+// tuple is the R2 transcript encoding E, independent of the protobuf wire format.
 func tuple(parts ...[]byte) []byte {
 	b := binary.BigEndian.AppendUint16(nil, uint16(len(parts)))
 	for _, p := range parts {
@@ -68,6 +69,8 @@ type credentials struct {
 	id     ID
 	public []byte
 	key    *mldsa65.PrivateKey
+	dk     *mlkem.DecapsulationKey768
+	auth   []byte
 }
 
 func fromSeed(root []byte) credentials {
@@ -77,7 +80,17 @@ func fromSeed(root []byte) credentials {
 	defer clear(seed)
 	pk, sk := mldsa65.NewKeyFromSeed((*[32]byte)(seed))
 	raw := pk.Bytes()
-	return credentials{identity(raw), raw, sk}
+	mac512 := hmac.New(sha512.New, root)
+	mac512.Write([]byte("mesh.encryption.mlkem768.v1"))
+	kemSeed := mac512.Sum(nil)
+	defer clear(kemSeed)
+	dk, err := mlkem.NewDecapsulationKey768(kemSeed)
+	if err != nil {
+		panic("fixed ML-KEM seed length")
+	}
+	share := privateAddress(raw, dk.EncapsulationKey().Bytes())
+	defer clear(share)
+	return credentials{identity(raw), raw, sk, dk, credential(share)}
 }
 
 func (c credentials) sign(label string, digest []byte) ([]byte, error) {
@@ -130,7 +143,7 @@ func openStore(dir, seedDir string) (*store, credentials, error) {
 			return nil, zero, err
 		}
 	}
-	seed, err := loadSeed(filepath.Join(seedDir, ".crypto_seed"))
+	seed, err := loadSeed(filepath.Join(seedDir, ".crypto_seed"), dir)
 	if err != nil {
 		f.Close()
 		return nil, zero, err
@@ -160,9 +173,15 @@ func openRegular(path string, flags int) (*os.File, error) {
 	return f, nil
 }
 
-func loadSeed(path string) ([]byte, error) {
+func loadSeed(path, stateDir string) ([]byte, error) {
 	f, err := openRegular(path, os.O_RDONLY)
 	if errors.Is(err, os.ErrNotExist) {
+		// Avoid replacing the identity of a signing-only store.
+		if _, statErr := os.Lstat(filepath.Join(stateDir, "identity.seed")); statErr == nil {
+			return nil, errors.New("a standalone signing seed is not a two-key identity")
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return nil, statErr
+		}
 		if err = publishSeed(path); err != nil && !errors.Is(err, os.ErrExist) {
 			return nil, err
 		}

@@ -38,8 +38,8 @@ jobs:
           unzip -q maude.zip -d proof-tools
           echo "$PWD/proof-tools" >> "$GITHUB_PATH"
 
-      - name: Prove enrollment properties
-        run: make -C src/shared/mesh symbolic SYMBOLIC_MODELS=enroll TAMARIN_RTS="-N2 -M5G"
+      - name: Prove enrollment and session properties
+        run: make -C src/shared/mesh symbolic SYMBOLIC_MODELS="enroll introduction handshake" TAMARIN_RTS="-N2 -M5G"
 
   test:
     name: ${{ matrix.platform }} (Rust ${{ matrix.rust }})

@@ -9,7 +9,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 #[cfg(windows)]
 mod windows;
 
-use crate::{NodeId, PublicKey, SigningSeed, canonicalize_socket_addr, random_bytes, sys};
+use crate::{
+    NodeId, PublicKey, RootSeed, SigningSeed, canonicalize_socket_addr, random_bytes, sys,
+};
 
 /// Root seed filename shared with NormFS / Station (`<data_dir>/.crypto_seed`).
 pub const ROOT_CRYPTO_SEED_FILE: &str = ".crypto_seed";
@@ -49,14 +51,14 @@ pub struct SavedPeer {
 }
 
 /// Crash-safe single-writer durable store for a mesh endpoint's root `.crypto_seed`
-/// (from which the isolated `"mesh.signing.mldsa65.v1"` subkey is derived), dynamically
+/// (from which signing and decryption keys are derived separately), dynamically
 /// enrolled peer public keys & relay hints, and per-peer monotonic `seq` / `floor` counters.
 ///
 /// Layout under `root`:
 /// - `.store.lock` (exclusive non-blocking writer lock held for lifetime of `DurableStore`)
 /// - `.crypto_seed` (32 bytes, mode `0600`, published without replacement)
 /// - `identity.pub` (1,952 bytes, derived mesh ML-DSA-65 public key)
-/// - `peers/<96-hex-peer-id>.pub` (1,952 bytes, self-certifying ML-DSA-65 public key)
+/// - `peers/<96-hex-peer-id>.contact` (3,136 bytes, private verification and encapsulation keys)
 /// - `peers/<96-hex-peer-id>.meta` (optional name + learned out-of-list relay/direct hints)
 /// - `peers/<96-hex-peer-id>.seq` (8-byte big-endian `u64`, reserved initiator seq ceiling)
 /// - `peers/<96-hex-peer-id>.floor` (8-byte big-endian `u64`, responder sequence floor)
@@ -145,14 +147,7 @@ impl DurableStore {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
             return Ok(Some(pk));
         }
-        let legacy = root.join("identity.seed");
-        if legacy.is_file() {
-            let seed = load_legacy_seed_file(&legacy)?;
-            let pk = seed
-                .public_key()
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-            return Ok(Some(pk));
-        }
+        reject_standalone_seed(root)?;
         let pub_path = root.join("identity.pub");
         if pub_path.is_file() {
             let raw = fs::read(&pub_path)?;
@@ -177,10 +172,6 @@ impl DurableStore {
         self.seed_dir.join(ROOT_CRYPTO_SEED_FILE)
     }
 
-    fn legacy_seed_path(&self) -> PathBuf {
-        self.root.join("identity.seed")
-    }
-
     pub fn public_key_path(&self) -> PathBuf {
         self.root.join("identity.pub")
     }
@@ -190,20 +181,15 @@ impl DurableStore {
         self.seq_disk_writes.load(Ordering::Acquire)
     }
 
-    /// Loads `<seed_dir>/.crypto_seed` (or publishes it atomically
-    /// so concurrent NormFS/Station startup never clobbers an existing seed), derives the
-    /// isolated `"mesh.signing.mldsa65.v1"` 32-byte ML-DSA-65 signing seed, and wipes the
-    /// temporary root buffer immediately. Falls back to legacy `identity.seed` if present.
+    /// Load or atomically publish the common root and derive both identity keys.
     pub fn load_or_generate_identity(&self) -> io::Result<(SigningSeed, PublicKey)> {
         let crypto_seed_path = self.seed_path();
-        let legacy_path = self.legacy_seed_path();
         let pub_path = self.public_key_path();
 
         let seed = if crypto_seed_path.exists() {
             derive_from_root_file(&crypto_seed_path)?
-        } else if legacy_path.exists() {
-            load_legacy_seed_file(&legacy_path)?
         } else {
+            reject_standalone_seed(&self.root)?;
             create_or_load_root_seed(&crypto_seed_path)?
         };
 
@@ -212,6 +198,16 @@ impl DurableStore {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         atomic_write(&pub_path, pk.as_bytes(), false)?;
         Ok((seed, pk))
+    }
+
+    /// Store the confidential two-key pin with the same protection as the seed.
+    pub fn write_contact(path: &Path, pk: &PublicKey) -> io::Result<()> {
+        let mut raw = pk
+            .contact_bytes()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let write = atomic_write(path, &raw, true);
+        unsafe { sys::mesh_crypto_wipe(raw.as_mut_ptr(), raw.len() as u32) };
+        write
     }
 
     /// Persists a dynamically verified peer public key and any learned out-of-list
@@ -225,8 +221,8 @@ impl DurableStore {
         direct_addrs: &[SocketAddr],
     ) -> io::Result<()> {
         let pid = pk.node_id();
-        let pub_path = self.peers_dir.join(format!("{pid}.pub"));
-        atomic_write(&pub_path, pk.as_bytes(), false)?;
+        let contact_path = self.peers_dir.join(format!("{pid}.contact"));
+        Self::write_contact(&contact_path, pk)?;
 
         let meta_path = self.peers_dir.join(format!("{pid}.meta"));
         let mut meta = String::new();
@@ -276,8 +272,7 @@ impl DurableStore {
         .map_err(|e| io::Error::other(format!("save_peer task failed: {e}")))?
     }
 
-    /// Loads all previously enrolled peers from `peers/*.pub`, strictly verifying
-    /// `pk.node_id() == filename_id` (`R2` defense-in-depth against disk tampering).
+    /// Load two-key pins from `peers/*.contact` and check each ID against its filename.
     pub fn load_saved_peers(&self) -> io::Result<Vec<SavedPeer>> {
         read_saved_peers_from_dir(&self.peers_dir)
     }
@@ -441,7 +436,7 @@ fn read_saved_peers_from_dir(peers_dir: &Path) -> io::Result<Vec<SavedPeer>> {
     for entry_res in entries {
         let entry = entry_res?;
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("pub") {
+        if path.extension().and_then(|e| e.to_str()) != Some("contact") {
             continue;
         }
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -451,10 +446,9 @@ fn read_saved_peers_from_dir(peers_dir: &Path) -> io::Result<Vec<SavedPeer>> {
             continue;
         };
         let raw = fs::read(&path)?;
-        let Ok(arr): Result<[u8; sys::MESH_PK_SIZE], _> = raw.try_into() else {
+        let Ok(public_key) = PublicKey::from_contact_bytes(&raw) else {
             continue;
         };
-        let public_key = PublicKey::from_bytes(arr);
         if public_key.node_id() != expected_id {
             continue;
         }
@@ -628,16 +622,22 @@ fn read_exact_seed_file(
     f.read_exact(out)
 }
 
-fn derive_from_root_file(path: &Path) -> io::Result<SigningSeed> {
-    let mut root = SigningSeed::from_bytes([0; sys::MESH_SEED_SIZE]);
-    read_exact_seed_file(path, ".crypto_seed", &mut root.0)?;
-    Ok(SigningSeed::derive_from_root(root.as_bytes()))
+// Never generate a different identity over a signing-only store.
+fn reject_standalone_seed(root: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(root.join("identity.seed")) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "a standalone signing seed is not a two-key identity",
+        )),
+    }
 }
 
-fn load_legacy_seed_file(path: &Path) -> io::Result<SigningSeed> {
-    let mut seed = SigningSeed::from_bytes([0; sys::MESH_SEED_SIZE]);
-    read_exact_seed_file(path, "identity.seed", &mut seed.0)?;
-    Ok(seed)
+fn derive_from_root_file(path: &Path) -> io::Result<SigningSeed> {
+    let mut root = RootSeed([0; sys::MESH_SEED_SIZE]);
+    read_exact_seed_file(path, ROOT_CRYPTO_SEED_FILE, &mut root.0)?;
+    Ok(SigningSeed::derive_from_root(&root.0))
 }
 
 /// Prefer an atomic exclusive rename, including on volumes without hard links.
@@ -727,9 +727,9 @@ fn write_root_seed(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn create_or_load_root_seed(path: &Path) -> io::Result<SigningSeed> {
-    let root = SigningSeed::generate().map_err(|e| io::Error::other(e.to_string()))?;
-    match write_root_seed(path, root.as_bytes()) {
-        Ok(()) => Ok(SigningSeed::derive_from_root(root.as_bytes())),
+    let root = RootSeed::generate().map_err(|e| io::Error::other(e.to_string()))?;
+    match write_root_seed(path, &root.0) {
+        Ok(()) => Ok(SigningSeed::derive_from_root(&root.0)),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => derive_from_root_file(path),
         Err(e) => Err(e),
     }
@@ -865,6 +865,34 @@ fn write_staged(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_contact_requires_both_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DurableStore::open(dir.path()).unwrap();
+        let pk = SigningSeed::generate().unwrap().public_key().unwrap();
+        let path = store.peers_dir.join(format!("{}.contact", pk.node_id()));
+        fs::write(&path, pk.as_bytes()).unwrap();
+        assert!(store.load_saved_peers().unwrap().is_empty());
+        store.save_peer(&pk, None, &[], &[], &[]).unwrap();
+        let saved = store.load_saved_peers().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].public_key == pk);
+        assert!(PublicKey::try_from_slice(&pk.contact_bytes().unwrap()).is_err());
+    }
+
+    #[test]
+    fn standalone_seed_cannot_silently_change_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("identity.seed");
+        fs::write(&file, [1; 32]).unwrap();
+        let store = DurableStore::open(dir.path()).unwrap();
+        assert!(DurableStore::read_only_identity(dir.path(), None).is_err());
+        assert!(store.load_or_generate_identity().is_err());
+        assert!(!store.seed_path().exists());
+        assert!(!store.public_key_path().exists());
+        assert!(fs::read(file).unwrap() == [1; 32]);
+    }
 
     #[test]
     fn concurrent_stores_publish_one_complete_seed() {

@@ -2,6 +2,7 @@ package ncmesh
 
 import (
 	"context"
+	"crypto/mlkem"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -35,8 +36,6 @@ type Config struct {
 
 	Peers                  []PeerConfig
 	PeerAddresses          []string
-	AllowPeers             []ID
-	AllowAll               bool
 	MaxPeers               int
 	IgnoreSavedPeers       bool
 	DisablePeerPersistence bool
@@ -55,7 +54,7 @@ type Endpoint struct {
 	names             targets
 	dnsWake           chan struct{}
 	answers           map[string][]netip.Addr
-	invites           map[*invite]bool
+	activeInvite      *invite
 	events            chan Event
 	local             credentials
 	store             *store
@@ -66,33 +65,37 @@ type Endpoint struct {
 
 	// Protocol state changes are serialized. Blocking DNS, TCP, reads and
 	// application backpressure run outside the critical section.
-	mu                  sync.Mutex
-	closed              bool
-	changed             chan struct{}
-	allowAll, relayOnly bool
-	cookieKey           []byte
-	peers               map[ID]*peer
-	listeners           map[uint16]*listener
-	relays              map[route]*relay
-	fragments           map[assemblyKey]*assembly
-	budget              int
-	refill              time.Time
+	mu        sync.Mutex
+	closed    bool
+	changed   chan struct{}
+	relayOnly bool
+	cookieKey []byte
+	peers     map[ID]*peer
+	listeners map[uint16]*listener
+	relays    map[route]*relay
+	fragments map[assemblyKey]*assembly
+	budget    int
+	refill    time.Time
 }
 
 type peer struct {
 	id                  ID
 	name                string
 	key                 *mldsa65.PublicKey
+	ek                  *mlkem.EncapsulationKey768
 	pinned, saved, auto bool
 	waiters             int
 	err                 error
 
 	// Enrollment state, discarded once a session is established.
-	invite           *invite
-	outbound         []byte
-	nonce, pushNonce []byte
-	parts, push      [2][]byte
-	lastEnroll       time.Time
+	contact            *contact
+	sealed, introNonce []byte
+	partialInvite      *invite
+	intro              [introParts][]byte
+	invite             *invite
+	outbound           []byte
+	nonce              []byte
+	lastEnroll         time.Time
 
 	// Configured paths outlive hints and DNS answers.
 	targets, learned                  targets
@@ -167,10 +170,10 @@ func Open(cfg Config) (*Endpoint, error) {
 		timers: cfg.Timers, remaining: max(65536, cfg.VerifyHorizon),
 		name: cfg.Name, maxPeers: cfg.MaxPeers,
 		noSave: cfg.DisablePeerPersistence, noUpgrade: cfg.DisableDirectUpgrade,
-		allowAll: cfg.AllowAll, relayOnly: cfg.RelayOnly,
-		names: names, dnsWake: make(chan struct{}, 1), answers: make(map[string][]netip.Addr),
-		invites: make(map[*invite]bool), events: make(chan Event, 256),
-		local: local, store: store, socket: socket, ctx: ctx, cancel: cancel,
+		relayOnly: cfg.RelayOnly,
+		names:     names, dnsWake: make(chan struct{}, 1), answers: make(map[string][]netip.Addr),
+		events: make(chan Event, 256),
+		local:  local, store: store, socket: socket, ctx: ctx, cancel: cancel,
 		changed: make(chan struct{}), cookieKey: random(48),
 		peers: make(map[ID]*peer), listeners: make(map[uint16]*listener),
 		relays: make(map[route]*relay), fragments: make(map[assemblyKey]*assembly),
@@ -211,8 +214,12 @@ func (e *Endpoint) Close() error {
 	e.socket.Close()
 	for _, p := range e.peers {
 		p.current = nil
+		clear(p.outbound)
+		p.contact = nil
+		p.ek = nil
 		p.failStreams(net.ErrClosed)
 	}
+	e.activeInvite = nil
 	e.signal()
 	e.mu.Unlock()
 	e.wg.Wait()
@@ -247,7 +254,7 @@ func (e *Endpoint) peerFor(id ID, pinned bool) *peer {
 }
 
 // Dial opens a reliable bidirectional stream. Direct UDP endpoints are supplied
-// separately from the identity. The context covers both the R1 and stream handshakes.
+// separately from the identity. The context covers both the session and stream handshakes.
 func (e *Endpoint) Dial(ctx context.Context, address string, port uint16, direct ...string) (net.Conn, error) {
 	if port == 0 {
 		return nil, errors.New("invalid virtual port")
@@ -284,6 +291,12 @@ func (e *Endpoint) Connect(ctx context.Context, address string, direct ...string
 	if e.closed {
 		return ID{}, net.ErrClosed
 	}
+	if d.contact == nil {
+		p := e.peers[d.id]
+		if p == nil || !p.pinned || p.ek == nil {
+			return ID{}, errContactRequired
+		}
+	}
 	p := e.peerFor(d.id, false)
 	if p == nil {
 		return ID{}, errors.New("peer limit reached")
@@ -292,11 +305,13 @@ func (e *Endpoint) Connect(ctx context.Context, address string, direct ...string
 	defer func() {
 		p.waiters--
 		if !p.pinned && p.waiters == 0 && p.current == nil {
+			clear(p.outbound)
 			delete(e.peers, p.id)
 			e.reconfigure()
 		}
 	}()
 	if p.current.valid() {
+		clear(d.secret)
 		d.secret = nil
 	}
 	p.apply(d, e.relayOnly)
@@ -439,7 +454,7 @@ func (e *Endpoint) run() {
 				e.mu.Unlock()
 				return
 			}
-			e.expireInvites(now)
+			e.expireInvite(now)
 			if now.Sub(e.refill) >= time.Second {
 				e.budget = 64
 				e.refill = now

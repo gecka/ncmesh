@@ -60,7 +60,7 @@ if [[ ${1:-} != --handover-only ]]; then
     tests=$(cargo test --locked --no-run --tests -p ncmesh -p mesh-relay -p mesh-node -p mesh-test --message-format=json-render-diagnostics |
         python3 "$regressions" --cargo-artifacts)
     (cd src/shared/meshgo && CGO_ENABLED=0 GOWORK=off go test -c -o "$bin/meshgo-tests" .)
-    runner=$("$engine" run -d --network none --cap-drop=ALL --tmpfs /tmp:rw,nosuid,nodev \
+    runner=$("$engine" run -d --network none --cap-drop=ALL --tmpfs /state:rw,nosuid,nodev,mode=0700 -e TMPDIR=/state \
         "$image" sleep infinity)
     containers+=("$runner")
     while IFS=$'\t' read -r name program; do
@@ -101,22 +101,22 @@ fixed=$prefix-fixed
 mobile=$prefix-mobile
 "$engine" network connect --ip 10.194.2.10 "$prefix-2" "$relay"
 for id in "$relay" "$mobile"; do
-    "$engine" cp src/sim/scripts/tcp_handover.py "$id:/tmp/tcp_handover.py"
+    "$engine" cp src/sim/scripts/tcp_handover.py "$id:/state/tcp_handover.py"
 done
-"$engine" exec -d "$relay" python3 /tmp/tcp_handover.py server >/dev/null
+"$engine" exec -d "$relay" python3 /state/tcp_handover.py server >/dev/null
 "$engine" exec -d "$relay" mesh-relay --tcp-listen 0.0.0.0:47621 >/dev/null
 for peer in "$mobile" "$fixed"; do
-    "$engine" exec "$peer" mesh-node keygen --state-dir /state --out-pub /state/local.pub >/dev/null
+    "$engine" exec "$peer" mesh-node keygen --state-dir /state --out-contact /state/local.contact >/dev/null
 done
 share_key() {
-    "$engine" exec "$1" cat /state/local.pub | "$engine" exec -i "$2" sh -c 'cat >/state/remote.pub'
+    "$engine" exec "$1" cat /state/local.contact | "$engine" exec -i "$2" sh -c 'umask 077; cat >/state/remote.contact'
 }
 share_key "$fixed" "$mobile"
 share_key "$mobile" "$fixed"
 for peer in "$mobile" "$fixed"; do
     "$engine" exec -d "$peer" sh -c '
         echo $$ >/state/pid
-        exec mesh-node run --state-dir /state --peer /state/remote.pub --relay-only --observe-paths \
+        exec mesh-node run --state-dir /state --peer /state/remote.contact --relay-only --observe-paths \
           --tcp-relay 10.194.1.10:47621 \
           --send-message handover --send-interval-ms 150 >/state/events 2>&1' >/dev/null
 done
@@ -187,7 +187,7 @@ check_path() {
     echo "Confirmed path updates on both peers, stable socket and 24 further messages each way"
 }
 start_change
-"$engine" exec "$mobile" python3 /tmp/tcp_handover.py switch "${SIM_MOBILE_PROFILE:-mobile}"
+"$engine" exec "$mobile" python3 /state/tcp_handover.py switch "${SIM_MOBILE_PROFILE:-mobile}"
 check_path 10.194.2.30
 # Lose the serving interface entirely and return to the original LAN.
 start_change

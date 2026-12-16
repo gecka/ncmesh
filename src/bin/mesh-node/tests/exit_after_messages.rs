@@ -24,6 +24,8 @@ async fn receive_only_goal_exits_while_sender_keeps_sending() {
             node()
                 .args(["keygen", "--state-dir"])
                 .arg(state)
+                .arg("--out-contact")
+                .arg(state.join("identity.contact"))
                 .status()
                 .await
                 .unwrap()
@@ -36,10 +38,10 @@ async fn receive_only_goal_exits_while_sender_keeps_sending() {
             .arg(&states[i])
             .arg("--listen")
             .arg(addresses[i].to_string())
-            .args(["--no-default-relays", "--peer"])
+            .arg("--peer")
             .arg(format!(
                 "{}@{}",
-                states[1 - i].join("identity.pub").display(),
+                states[1 - i].join("identity.contact").display(),
                 addresses[1 - i]
             ));
         cmd
