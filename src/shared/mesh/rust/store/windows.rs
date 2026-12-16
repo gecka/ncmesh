@@ -1,9 +1,10 @@
-//! Install the DACL at creation, before writing even the first seed byte.
+//! Protect new state at creation and restore the DACL of mesh-owned directories.
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::null_mut;
@@ -12,14 +13,16 @@ use windows_sys::Win32::{
     Security::{
         Authorization::{
             ConvertSidToStringSidA, ConvertStringSecurityDescriptorToSecurityDescriptorA,
-            SDDL_REVISION_1,
+            SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
         },
-        GetTokenInformation, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
-        TokenUser,
+        DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
+        PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
+        TOKEN_QUERY, TOKEN_USER, TokenUser,
     },
     Storage::FileSystem::{
-        CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, MoveFileW, OPEN_ALWAYS,
+        CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        MoveFileW, OPEN_ALWAYS, WRITE_DAC,
     },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
@@ -83,6 +86,42 @@ impl Private {
         }
         Ok(Self(attrs))
     }
+
+    fn apply_to(&self, dir: &File) -> io::Result<()> {
+        let (mut present, mut acl, mut defaulted) = (0, null_mut(), 0);
+        // SAFETY: the ACL is borrowed from our live descriptor through SetSecurityInfo.
+        if unsafe {
+            GetSecurityDescriptorDacl(
+                self.0.lpSecurityDescriptor,
+                &mut present,
+                &mut acl,
+                &mut defaulted,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // A null DACL would grant everyone full access.
+        if present == 0 || acl.is_null() {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        // SAFETY: this is the same open directory we checked for reparse points.
+        let status = unsafe {
+            SetSecurityInfo(
+                dir.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                acl,
+                null_mut(),
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(())
+    }
 }
 impl Drop for Private {
     fn drop(&mut self) {
@@ -102,23 +141,45 @@ fn wide(path: &Path) -> io::Result<Vec<u16>> {
     Ok(name)
 }
 
-pub(super) fn create_dir(path: &Path) -> io::Result<()> {
+pub(super) enum Directory {
+    Owned,
+    External,
+}
+
+pub(super) fn ensure_dir(path: &Path, kind: Directory) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let attrs = Private::new(true)?;
     let name = wide(path)?;
     // SAFETY: name and the security descriptor remain live through creation.
-    if unsafe { CreateDirectoryW(name.as_ptr(), &attrs.0) } == 0 {
+    let created = unsafe { CreateDirectoryW(name.as_ptr(), &attrs.0) } != 0;
+    if !created {
         let err = io::Error::last_os_error();
         if err.kind() != io::ErrorKind::AlreadyExists {
             return Err(err);
         }
     }
-    let meta = fs::symlink_metadata(path)?;
+    let repair = !created && matches!(kind, Directory::Owned);
+    let mut options = fs::OpenOptions::new();
+    options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    if repair {
+        // Exclusive access keeps SetSecurityInfo from propagating to children,
+        // which may include an independently managed seed directory.
+        options
+            .access_mode(FILE_READ_ATTRIBUTES | WRITE_DAC)
+            .share_mode(0);
+    } else {
+        options.access_mode(FILE_READ_ATTRIBUTES);
+    }
+    let dir = options.open(path)?;
+    let meta = dir.metadata()?;
     super::reject_reparse_point(&meta)?;
     if !meta.is_dir() {
         return Err(io::Error::from(io::ErrorKind::NotADirectory));
+    }
+    if repair {
+        attrs.apply_to(&dir)?;
     }
     Ok(())
 }

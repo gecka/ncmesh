@@ -13,32 +13,116 @@ import (
 func TestWindowsStorePermissions(t *testing.T) {
 	for _, peer := range []string{"Go", "Rust"} {
 		t.Run(peer, func(t *testing.T) {
-			root := filepath.Join(t.TempDir(), "state")
-			shared := t.TempDir()
-			before := storeDACL(t, shared).String()
-			for range 2 {
+			node := os.Getenv("NCMESH_NODE")
+			if peer == "Rust" && node == "" {
+				t.Skip("set NCMESH_NODE to a built mesh-node executable")
+			}
+			open := func(root, shared string) error {
 				if peer == "Rust" {
-					node := os.Getenv("NCMESH_NODE")
-					if node == "" {
-						t.Skip("set NCMESH_NODE to a built mesh-node executable")
+					args := []string{"keygen", "--state-dir", root}
+					if shared != "" {
+						args = append(args, "--seed-dir", shared)
 					}
-					if err := exec.Command(node, "keygen", "--state-dir", root, "--seed-dir", shared).Run(); err != nil {
+					return exec.Command(node, args...).Run()
+				}
+				s, _, err := openStore(root, shared)
+				if err != nil {
+					return err
+				}
+				return s.lock.Close()
+			}
+			t.Run("CreateAndReopen", func(t *testing.T) {
+				root := filepath.Join(t.TempDir(), "state")
+				shared := t.TempDir()
+				before := storeDACL(t, shared).String()
+				for range 2 {
+					if err := open(root, shared); err != nil {
 						t.Fatal(err)
 					}
-				} else {
-					s, _, err := openStore(root, shared)
-					if err != nil {
-						t.Fatal(err)
+					checkPrivateStore(t, root, shared)
+					if storeDACL(t, shared).String() != before {
+						t.Fatal("external directory permissions changed")
 					}
-					if err := s.lock.Close(); err != nil {
-						t.Fatal(err)
+				}
+			})
+			t.Run("Upgrade", func(t *testing.T) {
+				root := filepath.Join(t.TempDir(), "state")
+				peers := filepath.Join(root, "peers")
+				shared := filepath.Join(root, "shared")
+				if err := os.MkdirAll(peers, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(shared, 0700); err != nil {
+					t.Fatal(err)
+				}
+				// Model an old store with inherited permissions. Even a nested
+				// external seed directory must keep its original ACL.
+				for _, path := range []string{root, peers, shared} {
+					control, _, err := storeDACL(t, path).Control()
+					if err != nil || control&windows.SE_DACL_PROTECTED != 0 {
+						t.Fatal("expected an unprotected directory before upgrade")
 					}
+				}
+				before := storeDACL(t, shared).String()
+				if err := open(root, shared); err != nil {
+					t.Fatal(err)
 				}
 				checkPrivateStore(t, root, shared)
 				if storeDACL(t, shared).String() != before {
-					t.Fatal("external directory permissions changed")
+					t.Fatal("repair propagated to the nested seed directory")
 				}
-			}
+			})
+			t.Run("RepairOnReopen", func(t *testing.T) {
+				root := filepath.Join(t.TempDir(), "state")
+				if err := open(root, ""); err != nil {
+					t.Fatal(err)
+				}
+				// Keep protection enabled but add an explicit directory listing grant.
+				user, err := windows.GetCurrentProcessToken().GetTokenUser()
+				if err != nil {
+					t.Fatal(err)
+				}
+				sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;" + user.User.Sid.String() + ")(A;OICI;FA;;;SY)(A;;0x1;;;BA)")
+				if err != nil {
+					t.Fatal(err)
+				}
+				acl, _, err := sd.DACL()
+				if err != nil || acl == nil || acl.AceCount != 3 {
+					t.Fatal("invalid test ACL")
+				}
+				for _, path := range []string{root, filepath.Join(root, "peers")} {
+					if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+						windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := open(root, ""); err != nil {
+					t.Fatal(err)
+				}
+				checkPrivateStore(t, root, root)
+			})
+			t.Run("RejectJunction", func(t *testing.T) {
+				base := t.TempDir()
+				root := filepath.Join(base, "state")
+				target := filepath.Join(base, "target")
+				for _, dir := range []string{root, target} {
+					if err := os.Mkdir(dir, 0700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				cmd := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", "state\\peers", "target")
+				cmd.Dir = base
+				if err := cmd.Run(); err != nil {
+					t.Fatal(err)
+				}
+				before := storeDACL(t, target).String()
+				if err := open(root, ""); err == nil {
+					t.Fatal("accepted a junction as the peers directory")
+				}
+				if storeDACL(t, target).String() != before {
+					t.Fatal("changed the junction target's permissions")
+				}
+			})
 		})
 	}
 }
@@ -77,6 +161,12 @@ func checkPrivateStore(t *testing.T, root, shared string) {
 			id := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
 			if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE || ace.Header.AceFlags&windows.INHERITED_ACE != 0 {
 				t.Fatal("expected explicit allow entries")
+			}
+			if path == root || path == filepath.Join(root, "peers") {
+				const inherit = windows.OBJECT_INHERIT_ACE | windows.CONTAINER_INHERIT_ACE
+				if ace.Header.AceFlags&inherit != inherit {
+					t.Fatal("private directory grants must cover new children")
+				}
 			}
 			hasUser = hasUser || id.Equals(user.User.Sid)
 			hasSystem = hasSystem || id.IsWellKnown(windows.WinLocalSystemSid)

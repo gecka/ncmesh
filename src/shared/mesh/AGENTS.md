@@ -31,8 +31,9 @@
 - Record a zero window only on a sent ACK. Back off probes and bound stalled writes
   even if the peer keeps replying with a zero window.
 - Lock `.store.lock` and sync the complete seed before publishing without replacement.
-  Prefer anonymous staging on Linux. Protect new Windows files and directories at
-  creation and leave the ACL of an existing external seed directory intact.
+  Prefer anonymous staging on Linux. On Windows protect new state at creation and
+  restore the private DACL on the state root and `peers` through validated directory
+  handles. Preserve the ACL of any existing external seed directory.
 
 ## Known Gaps (Do Not Assume)
 

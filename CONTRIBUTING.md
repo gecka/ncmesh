@@ -63,8 +63,9 @@ sanitizers, simulator configuration checks and `make test-sim` under Docker.
 The slow mobile profile, six-phase lab and proof suites run separately.
 
 The [Windows x86-64 job](.github/workflows/ci.yml) builds `mesh-node` and
-tests seed publication and store permissions. It checks the Rust and Go
-clients on creation and reopen, including the existing external seed directory.
+tests seed publication and store permissions. For Rust and Go it checks creation,
+repair of inherited and explicitly modified directory permissions, rejection of
+junctions, and preservation of existing external seed directory permissions.
 The Windows job covers storage only.
 
 The dependency audit checks `Cargo.lock` on dependency changes, pushes to

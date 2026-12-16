@@ -94,15 +94,22 @@ type store struct {
 	lock *os.File
 }
 
+type directoryKind uint8
+
+const (
+	ownedDir directoryKind = iota
+	externalDir
+)
+
 func openStore(dir, seedDir string) (*store, credentials, error) {
 	var zero credentials
 	if dir == "" {
 		return nil, zero, errors.New("state directory required")
 	}
-	if err := ensurePrivateDir(dir); err != nil {
+	if err := ensureDir(dir, ownedDir); err != nil {
 		return nil, zero, err
 	}
-	if err := ensurePrivateDir(filepath.Join(dir, "peers")); err != nil {
+	if err := ensureDir(filepath.Join(dir, "peers"), ownedDir); err != nil {
 		return nil, zero, err
 	}
 	f, err := openRegular(filepath.Join(dir, ".store.lock"), os.O_CREATE|os.O_RDWR)
@@ -117,9 +124,11 @@ func openStore(dir, seedDir string) (*store, credentials, error) {
 	if seedDir == "" {
 		seedDir = dir
 	}
-	if err := ensurePrivateDir(seedDir); err != nil {
-		f.Close()
-		return nil, zero, err
+	if seedDir != dir {
+		if err := ensureDir(seedDir, externalDir); err != nil {
+			f.Close()
+			return nil, zero, err
+		}
 	}
 	seed, err := loadSeed(filepath.Join(seedDir, ".crypto_seed"))
 	if err != nil {

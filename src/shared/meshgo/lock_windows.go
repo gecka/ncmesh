@@ -61,7 +61,7 @@ func publishNoReplace(from, to string) error {
 }
 
 // Set a protected DACL before writing data, including in an external
-// seed directory. Existing files and directories keep their permissions.
+// seed directory. Only mesh-owned directories are repaired on reopen.
 func privateAttributes(directory bool) (*windows.SecurityAttributes, error) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
@@ -78,7 +78,7 @@ func privateAttributes(directory bool) (*windows.SecurityAttributes, error) {
 	return &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}, nil
 }
 
-func ensurePrivateDir(dir string) error {
+func ensureDir(dir string, kind directoryKind) error {
 	if err := os.MkdirAll(filepath.Dir(filepath.Clean(dir)), 0700); err != nil {
 		return err
 	}
@@ -93,14 +93,39 @@ func ensurePrivateDir(dir string) error {
 	if err = windows.CreateDirectory(p, attrs); err != nil && !os.IsExist(err) {
 		return err
 	}
-	flags, err := windows.GetFileAttributes(p)
+	repair := err != nil && kind == ownedDir
+	access, share := uint32(windows.FILE_READ_ATTRIBUTES), uint32(windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE)
+	if repair {
+		// Exclusive access keeps SetSecurityInfo from propagating the change
+		// into existing children, including a nested external seed directory.
+		access |= windows.WRITE_DAC
+		share = 0
+	}
+	h, err := windows.CreateFile(p, access, share, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
 		return err
 	}
-	if flags&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != windows.FILE_ATTRIBUTE_DIRECTORY {
+	defer windows.CloseHandle(h)
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return err
+	}
+	if info.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != windows.FILE_ATTRIBUTE_DIRECTORY {
 		return os.ErrInvalid
 	}
-	return nil
+	if !repair {
+		return nil
+	}
+	acl, _, err := attrs.SecurityDescriptor.DACL()
+	if err != nil {
+		return err
+	}
+	if acl == nil { // A null DACL would grant everyone full access.
+		return os.ErrInvalid
+	}
+	return windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil)
 }
 
 func createPrivateTemp(dir string) (*os.File, error) {

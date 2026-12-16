@@ -13,7 +13,9 @@
 - Bound TCP reads and writes. Reset registration on reconnect. Keep probes independent
   of discovery queries and test timeouts with `testing/synctest`.
 - Publish only a synced, complete seed without replacement. Reject symlinked seed and
-  lock files. Protect new Windows state with an explicit DACL.
+  lock files. On Windows protect new state at creation and restore the private
+  DACL on the state root and `peers` through validated directory handles.
+  Preserve the ACL of any existing external seed directory.
 
 ## Known Gaps (Do Not Assume)
 

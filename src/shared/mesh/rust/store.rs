@@ -735,7 +735,7 @@ fn create_or_load_root_seed(path: &Path) -> io::Result<SigningSeed> {
     }
 }
 
-/// Ensures a mesh-owned directory (`state_dir` or `state_dir/peers`) exists with `0700` mode.
+/// Restore private permissions on the state root and its peers directory on every open.
 fn ensure_owned_private_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -751,7 +751,7 @@ fn ensure_owned_private_dir(path: &Path) -> io::Result<()> {
         dir.set_permissions(fs::Permissions::from_mode(0o700))?;
     }
     #[cfg(windows)]
-    windows::create_dir(path)?;
+    windows::ensure_dir(path, windows::Directory::Owned)?;
     #[cfg(not(any(unix, windows)))]
     fs::create_dir_all(path)?;
     Ok(())
@@ -773,7 +773,7 @@ fn ensure_external_dir_exists(path: &Path) -> io::Result<()> {
         builder.create(path)?;
     }
     #[cfg(windows)]
-    windows::create_dir(path)?;
+    windows::ensure_dir(path, windows::Directory::External)?;
     #[cfg(not(any(unix, windows)))]
     fs::create_dir_all(path)?;
     Ok(())
