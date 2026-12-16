@@ -95,6 +95,12 @@ enum SubnetBucket {
 }
 
 impl SubnetBucket {
+    // Loopback ports distinguish local relays for routing and gossip. A port
+    // change must not grant a new budget for unauthenticated handshake work.
+    fn handshake_source(ip: IpAddr) -> Self {
+        Self::from_addr(SocketAddr::new(ip, 0))
+    }
+
     fn from_addr(addr: SocketAddr) -> Self {
         let canon = canonicalize_socket_addr(addr);
         if canon.ip().is_loopback() {
@@ -204,11 +210,7 @@ impl SourceWork {
         {
             self.0.pop_front();
         }
-        let source = if addr.ip().is_loopback() {
-            SubnetBucket::LoopbackPort(0)
-        } else {
-            SubnetBucket::from_addr(addr)
-        };
+        let source = SubnetBucket::handshake_source(addr.ip());
         if self.0.len() >= total
             || self.0.iter().filter(|(_, s)| *s == source).count() >= per_source
         {
@@ -1579,17 +1581,14 @@ impl FederationEngine {
             None => {
                 // Claimed IDs are unverified. Bound pending work by source
                 // even on allowlisted meshes, without evicting other peers.
+                let source = SubnetBucket::handshake_source(ep.addr.ip());
                 if self.inbound_hs.len() >= MAX_PENDING_HANDSHAKES
                     || self
                         .inbound_hs
                         .iter()
-                        .filter(|a| {
-                            a.ep.addr.ip() == ep.addr.ip()
-                                || SubnetBucket::from_addr(a.ep.addr)
-                                    == SubnetBucket::from_addr(ep.addr)
-                        })
+                        .filter(|a| SubnetBucket::handshake_source(a.ep.addr.ip()) == source)
                         .count()
-                        >= 4
+                        >= Limits::pending_per_source()
                 {
                     return;
                 }
@@ -3392,6 +3391,34 @@ mod routing_tests {
     }
 
     #[test]
+    fn loopback_relays_share_handshake_work_but_keep_distinct_routes() {
+        let local = "127.0.0.1:1000".parse().unwrap();
+        let other = "127.0.0.1:2000".parse().unwrap();
+        assert_ne!(
+            SubnetBucket::from_addr(local),
+            SubnetBucket::from_addr(other)
+        );
+        for (limit, total) in [
+            (Limits::hellos_per_source(), Limits::hello_budget()),
+            (Limits::auth_per_source(), MAX_PENDING_HANDSHAKES),
+        ] {
+            let mut work = SourceWork::default();
+            for _ in 0..limit {
+                assert!(work.take(0, local, limit, total));
+            }
+            for alias in [
+                other,
+                "[::1]:2000".parse().unwrap(),
+                "[::ffff:127.0.0.1]:2000".parse().unwrap(),
+            ] {
+                assert!(!work.take(999, alias, limit, total), "{alias}");
+            }
+            assert!(work.take(999, "192.0.2.1:2000".parse().unwrap(), limit, total));
+            assert!(work.take(1000, other, limit, total));
+        }
+    }
+
+    #[test]
     fn handshake_limits_preserve_pending_work_and_consume_each_attempt_once() {
         let mut engine = FederationEngine::new(
             SigningSeed::generate().unwrap(),
@@ -3438,7 +3465,7 @@ mod routing_tests {
         assert_eq!(engine.drain_outbox().len(), 1);
         engine.on_peer_hello(ep, &hello, 1001);
         assert_eq!(engine.drain_outbox().len(), 1);
-        let chunk = |engine: &mut FederationEngine, nonce: u8, index: u32| {
+        let chunk = |engine: &mut FederationEngine, ep: TrunkEndpoint, nonce: u8, index: u32| {
             let frame = pb::AuthInit {
                 node: peer.as_bytes(),
                 nonce: &[nonce; 16],
@@ -3451,20 +3478,25 @@ mod routing_tests {
             engine.on_auth_init_chunk(ep, &frame, &[], 1002);
         };
         for nonce in 0..10 {
-            chunk(&mut engine, nonce, 0);
+            chunk(&mut engine, ep, nonce, 0);
         }
-        assert_eq!(engine.inbound_hs.len(), 4);
+        let alias = TrunkEndpoint {
+            addr: "[::1]:43".parse().unwrap(),
+            ..ep
+        };
+        chunk(&mut engine, alias, 10, 0);
+        assert_eq!(engine.inbound_hs.len(), Limits::pending_per_source());
         assert_eq!(engine.inbound_hs[0].init_nonce, [0; 16]);
         for _ in 0..2 {
             for index in 0..AUTH_CHUNKS {
-                chunk(&mut engine, 0, index as u32);
+                chunk(&mut engine, ep, 0, index as u32);
             }
         }
         assert_eq!(engine.auth_work.0.len(), 1);
         assert_eq!(engine.inbound_hs.len(), 3);
         for nonce in 1..=8 {
             for index in 0..AUTH_CHUNKS {
-                chunk(&mut engine, nonce, index as u32);
+                chunk(&mut engine, ep, nonce, index as u32);
             }
         }
         assert_eq!(engine.auth_work.0.len(), 4);

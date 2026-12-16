@@ -48,6 +48,9 @@ impl Federation {
     pub(crate) const fn hello_budget() -> usize {
         128
     }
+    pub(crate) const fn pending_per_source() -> usize {
+        4
+    }
     pub(crate) const fn auth_per_source() -> usize {
         4
     }
