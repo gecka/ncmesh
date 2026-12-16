@@ -63,13 +63,15 @@ func TestWindowsStorePermissions(t *testing.T) {
 						t.Fatal("expected an unprotected directory before upgrade")
 					}
 				}
-				before := storeDACL(t, shared).String()
+				before := directoryACL(t, shared)
 				if err := open(root, shared); err != nil {
 					t.Fatal(err)
 				}
 				checkPrivateStore(t, root, shared)
-				if storeDACL(t, shared).String() != before {
-					t.Fatal("repair propagated to the nested seed directory")
+				after := directoryACL(t, shared)
+				if before != after {
+					t.Fatalf("nested seed directory changed: named=%t handle=%t control=%x->%x entries=%d->%d",
+						before.named != after.named, before.handle != after.handle, before.control, after.control, before.entries, after.entries)
 				}
 			})
 			t.Run("RepairOnReopen", func(t *testing.T) {
@@ -125,6 +127,35 @@ func TestWindowsStorePermissions(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Compare the ACL through both APIs. Failure reports should never include SIDs.
+type aclSnapshot struct {
+	named, handle string
+	control       windows.SECURITY_DESCRIPTOR_CONTROL
+	entries       uint16
+}
+
+func directoryACL(t *testing.T, path string) aclSnapshot {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	sd, err := windows.GetSecurityInfo(windows.Handle(f.Fd()), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acl, _, err := sd.DACL()
+	if err != nil || acl == nil {
+		t.Fatal("missing directory ACL")
+	}
+	control, _, err := sd.Control()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return aclSnapshot{storeDACL(t, path).String(), sd.String(), control, acl.AceCount}
 }
 
 func storeDACL(t *testing.T, path string) *windows.SECURITY_DESCRIPTOR {

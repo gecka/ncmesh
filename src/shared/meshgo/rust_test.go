@@ -31,7 +31,10 @@ func TestRustPeer(t *testing.T) {
 				udp, tcp = rustRelay(t, ctx)
 				cfg.RelayOnly = mode != "upgrade"
 				if mode == "upgrade" {
+					// Both peers advertise their relay. Keep the unshaped
+					// upstream out of those hints so it cannot win the race.
 					cfg.Relays = []string{delayedUDP(t, udp)}
+					udp = delayedUDP(t, udp)
 				} else if mode == "udp" {
 					cfg.Relays = []string{udp}
 				} else {
