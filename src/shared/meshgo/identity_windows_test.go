@@ -129,7 +129,8 @@ func TestWindowsStorePermissions(t *testing.T) {
 	}
 }
 
-// Compare the ACL through both APIs. Failure reports should never include SIDs.
+// Compare the ACL through both APIs. Compare every ACE byte in order, including
+// the mask, inheritance flags and SID. Never log the descriptors or SIDs.
 type aclSnapshot struct {
 	named, handle string
 	control       windows.SECURITY_DESCRIPTOR_CONTROL
@@ -155,7 +156,25 @@ func directoryACL(t *testing.T, path string) aclSnapshot {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return aclSnapshot{storeDACL(t, path).String(), sd.String(), control, acl.AceCount}
+	return aclSnapshot{aclEntries(t, storeDACL(t, path)), aclEntries(t, sd), control, acl.AceCount}
+}
+
+func aclEntries(t *testing.T, sd *windows.SECURITY_DESCRIPTOR) string {
+	t.Helper()
+	acl, _, err := sd.DACL()
+	if err != nil || acl == nil {
+		t.Fatal("missing directory ACL")
+	}
+	var data []byte
+	for i := uint32(0); i < uint32(acl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(acl, i, &ace); err != nil {
+			t.Fatal(err)
+		}
+		// GetAce returns the variable-length entry, including its header.
+		data = append(data, unsafe.Slice((*byte)(unsafe.Pointer(ace)), ace.Header.AceSize)...)
+	}
+	return string(data)
 }
 
 func storeDACL(t *testing.T, path string) *windows.SECURITY_DESCRIPTOR {
