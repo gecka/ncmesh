@@ -10,6 +10,13 @@ returns peer circuits and observed UDP addresses in `PEERS`. Federated relays
 use signed link-state advertisements and rendezvous lookups to route opaque
 datagrams across up to three inter-relay trunks within the 1,200-byte cap.
 
+Each relay authenticates incoming Trunk packets over UDP and TCP.
+Trunk packets above 1,120 bytes travel in two authenticated frames. Both
+must arrive before forwarding. The relay charges the reassembled packet
+once against the sending neighbor's allowance and the shared relay budget.
+The byte count excludes the outer authentication headers. Clients behind
+one neighbor share its allowance.
+
 ## How a relay chooses the next hop
 
 For data, the relay computes the lowest total cost for each destination with

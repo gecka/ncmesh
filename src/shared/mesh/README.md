@@ -17,7 +17,7 @@ the whole session with a freshly authenticated one.
 
 ```toml
 [dependencies]
-ncmesh = "0.0.6"
+ncmesh = "0.0.7"
 ```
 
 ```rust
@@ -138,6 +138,18 @@ A missing, incomplete or malformed report leaves the path unknown.
 Relays can misreport their own path. These IDs are for diagnostics and
 carry no authority. The additional fields leave the four handshake flights and
 the 1,200-byte limit unchanged.
+
+### Event delivery and stream completion
+
+Drain the ordinary `MeshService` event queue continuously. When it fills,
+the service drops new message events. A connection, migration or close
+event pauses packet intake until the receiver makes room. Handle commands
+and shutdown can still run.
+
+On a Rust `MeshStream`, `flush()` waits for the peer to acknowledge the
+bytes written so far. `shutdown()` also waits for acknowledgement of the
+write half's FIN. The peer application may still have unread bytes.
+Keep the mux running until shutdown completes.
 
 Hosts that log connections can call `MeshService::start_observed`. It
 returns the handle, ordinary events, peer events and worker. Give the
@@ -395,7 +407,7 @@ PATH=$PWD/build/tools/tamarin:$PWD/build/tools/maude:$PATH make symbolic
 | `make smoke` | The same plus the vacuity checks; this is the one to run before a push | 40 to 60 minutes |
 | `make prove-relay-reports` | Checks the C contracts and runtime guards for relay reports with smoke tests | about 20 minutes |
 | `make prove WP_FCT=mesh_slot_open,mesh_session_open` | Proves only the named functions, for work in progress | a minute or two |
-| `make symbolic` | Checks all 8 Tamarin models (`handshake`, `path`, `relay`, `lifecycle`, `enroll`, `stream`, `observations`, `federation`). Needs about 16 GB of memory | about 9 minutes |
+| `make symbolic` | Checks all 9 Tamarin models (`handshake`, `path`, `relay`, `lifecycle`, `enroll`, `stream`, `observations`, `federation`, `trunk`). Defaults to a 16 GB heap limit | Depends on proof search, especially the three-relay witness |
 
 The run succeeds only if it ends with `Proved goals: N / N` and exit status
 0. Settings, all overridable on the command line:
