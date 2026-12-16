@@ -17,3 +17,7 @@ func syncDir(path string) error {
 	defer dir.Close()
 	return dir.Sync()
 }
+
+func openNoFollow(path string, flags int) (*os.File, error) {
+	return os.OpenFile(path, flags|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
+}

@@ -102,7 +102,7 @@ func openStore(dir, seedDir string) (*store, credentials, error) {
 	if err := os.MkdirAll(filepath.Join(dir, "peers"), 0700); err != nil {
 		return nil, zero, err
 	}
-	f, err := os.OpenFile(filepath.Join(dir, ".store.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	f, err := openRegular(filepath.Join(dir, ".store.lock"), os.O_CREATE|os.O_RDWR)
 	if err != nil {
 		return nil, zero, err
 	}
@@ -132,40 +132,77 @@ func openStore(dir, seedDir string) (*store, credentials, error) {
 	return s, local, nil
 }
 
-func loadSeed(path string) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err == nil {
-		root := random(32)
-		if _, err = f.Write(root); err == nil {
-			err = f.Sync()
-		}
-		closeErr := f.Close()
-		if err != nil {
-			return nil, err
-		}
-		if closeErr != nil {
-			return nil, closeErr
-		}
-		return root, syncDir(filepath.Dir(path))
-	}
-	if !errors.Is(err, os.ErrExist) {
-		return nil, err
-	}
-	stat, err := os.Lstat(path)
+func openRegular(path string, flags int) (*os.File, error) {
+	f, err := openNoFollow(path, flags)
 	if err != nil {
 		return nil, err
 	}
-	if !stat.Mode().IsRegular() || stat.Size() != 32 {
-		return nil, errors.New("invalid Mesh seed file")
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		f.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New("expected a regular state file")
 	}
-	f, err = os.Open(path)
+	return f, nil
+}
+
+func loadSeed(path string) ([]byte, error) {
+	f, err := openRegular(path, os.O_RDONLY)
+	if errors.Is(err, os.ErrNotExist) {
+		if err = publishSeed(path); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+		f, err = openRegular(path, os.O_RDONLY)
+	}
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	stat, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if stat.Size() != 32 {
+		return nil, errors.New("invalid Mesh seed file")
+	}
 	seed := make([]byte, 32)
-	_, err = io.ReadFull(f, seed)
-	return seed, err
+	if _, err := io.ReadFull(f, seed); err != nil {
+		clear(seed)
+		return nil, err
+	}
+	return seed, nil
+}
+
+// Publish only a complete file. Another store sharing this directory may
+// already have won, in which case every caller loads the winning seed.
+func publishSeed(path string) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".mesh-seed-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	root := random(32)
+	defer clear(root)
+	if _, err = f.Write(root); err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err = publishNoReplace(f.Name(), path); err != nil {
+		return err
+	}
+	if err = os.Remove(f.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return syncDir(dir)
 }
 
 // Persist a sequence before sending M1 or answering a verified M1. Use the

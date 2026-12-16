@@ -24,6 +24,19 @@ _Static_assert(sizeof(mesh_status) == sizeof(int32_t) &&
                _Alignof(mesh_status) == _Alignof(int32_t) &&
                MESH_OK == 0 && MESH_REJECT == 1, "mesh_status ABI");
 
+size_t mesh_ffi_state_layout(size_t index)
+{
+    static const size_t layout[] = {
+        sizeof(mesh_cookie_keys), _Alignof(mesh_cookie_keys),
+        sizeof(mesh_rate_bucket), _Alignof(mesh_rate_bucket),
+        sizeof(mesh_send), _Alignof(mesh_send),
+        sizeof(mesh_verify), _Alignof(mesh_verify),
+        sizeof(mesh_slot), _Alignof(mesh_slot),
+        sizeof(mesh_session), _Alignof(mesh_session),
+    };
+    return index < sizeof layout / sizeof *layout ? layout[index] : SIZE_MAX;
+}
+
 size_t mesh_ffi_control_layout(size_t index)
 {
     return index < sizeof mesh_control_layout / sizeof *mesh_control_layout

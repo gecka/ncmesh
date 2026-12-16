@@ -434,6 +434,7 @@ pub struct mesh_relay {
 
 unsafe extern "C" {
     #[cfg(test)]
+    pub fn mesh_ffi_state_layout(index: usize) -> usize;
     pub fn mesh_ffi_control_layout(index: usize) -> usize;
     pub fn mesh_crypto_wipe(p: *mut u8, n: u32);
     pub fn mesh_crypto_equal(a: *const u8, b: *const u8, n: u32) -> i32;

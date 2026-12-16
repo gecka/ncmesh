@@ -155,6 +155,13 @@ impl<'a> Hints<'a> {
                 "repeated field exceeds 24 entries",
             ));
         }
+        check_byte_lengths(
+            self.direct
+                .iter()
+                .map(|b| b.len())
+                .chain(self.udp.iter().map(|b| b.len()))
+                .chain(self.tcp.iter().map(|b| b.len())),
+        )?;
         let mut raw = RawHints {
             channel: self.channel,
             flags: self.flags,
@@ -617,6 +624,7 @@ impl<'a> Gossip<'a> {
                 "repeated field exceeds 24 entries",
             ));
         }
+        check_byte_lengths(self.entries.iter().map(|b| b.len()))?;
         let mut raw = RawGossip {
             entries: Spans::from_slices(&self.entries),
         };
@@ -753,6 +761,13 @@ impl<'a> LinkState<'a> {
                 "repeated field exceeds 24 entries",
             ));
         }
+        check_byte_lengths(
+            std::iter::once(self.domain.len())
+                .chain(std::iter::once(self.origin.len()))
+                .chain(std::iter::once(self.udp.len()))
+                .chain(std::iter::once(self.tcp.len()))
+                .chain(self.neighbors.iter().map(|b| b.len())),
+        )?;
         let mut raw = RawLinkState {
             domain: self.domain.into(),
             origin: self.origin.into(),
@@ -1604,6 +1619,10 @@ fn check_control_layouts() {
         offset_of!(RawEnrollProbe, target),
         offset_of!(RawEnrollProbe, padding),
     ];
+    assert_eq!(
+        unsafe { crate::sys::mesh_ffi_control_layout(expected.len()) },
+        usize::MAX
+    );
     for (index, value) in expected.into_iter().enumerate() {
         assert_eq!(
             unsafe { crate::sys::mesh_ffi_control_layout(index) },

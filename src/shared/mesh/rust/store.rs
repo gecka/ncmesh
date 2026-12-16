@@ -187,7 +187,7 @@ impl DurableStore {
         self.seq_disk_writes.load(Ordering::Acquire)
     }
 
-    /// Loads `<seed_dir>/.crypto_seed` (or publishes it with a hard link
+    /// Loads `<seed_dir>/.crypto_seed` (or publishes it atomically
     /// so concurrent NormFS/Station startup never clobbers an existing seed), derives the
     /// isolated `"mesh.signing.mldsa65.v1"` 32-byte ML-DSA-65 signing seed, and wipes the
     /// temporary root buffer immediately. Falls back to legacy `identity.seed` if present.
@@ -514,9 +514,13 @@ fn open_and_try_lock(lock_path: &Path) -> io::Result<File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600)
-            .custom_flags(unsafe { sys::mesh_ffi_o_nofollow() });
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    open_reparse_point(&mut opts);
     let f = opts.open(lock_path)?;
+    #[cfg(windows)]
+    reject_reparse_point(&f.metadata()?)?;
     if !f.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -554,7 +558,29 @@ fn open_and_try_lock(lock_path: &Path) -> io::Result<File> {
     Ok(f)
 }
 
-fn read_exact_seed_file(path: &Path, label: &str) -> io::Result<[u8; sys::MESH_SEED_SIZE]> {
+#[cfg(windows)]
+fn open_reparse_point(opts: &mut OpenOptions) {
+    use std::os::windows::fs::OpenOptionsExt;
+    opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+}
+
+#[cfg(windows)]
+fn reject_reparse_point(meta: &fs::Metadata) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    if meta.file_attributes() & 0x400 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unexpected reparse point",
+        ));
+    }
+    Ok(())
+}
+
+fn read_exact_seed_file(
+    path: &Path,
+    label: &str,
+    out: &mut [u8; sys::MESH_SEED_SIZE],
+) -> io::Result<()> {
     use std::io::Read;
 
     let mut opts = OpenOptions::new();
@@ -562,12 +588,13 @@ fn read_exact_seed_file(path: &Path, label: &str) -> io::Result<[u8; sys::MESH_S
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let nofollow = unsafe { sys::mesh_ffi_o_nofollow() };
-        if nofollow != 0 {
-            opts.custom_flags(nofollow);
-        }
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    open_reparse_point(&mut opts);
     let mut f = opts.open(path)?;
+    #[cfg(windows)]
+    reject_reparse_point(&f.metadata()?)?;
     if !f.metadata()?.file_type().is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -583,64 +610,83 @@ fn read_exact_seed_file(path: &Path, label: &str) -> io::Result<[u8; sys::MESH_S
         }
     }
 
-    let mut scratch = [0u8; sys::MESH_SEED_SIZE + 1];
-    let mut filled = 0usize;
-    while filled < scratch.len() {
-        match f.read(&mut scratch[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => {
-                unsafe {
-                    sys::mesh_crypto_wipe(scratch.as_mut_ptr(), scratch.len() as u32);
-                }
-                return Err(err);
-            }
-        }
-    }
-    if filled != sys::MESH_SEED_SIZE {
-        unsafe {
-            sys::mesh_crypto_wipe(scratch.as_mut_ptr(), scratch.len() as u32);
-        }
+    if f.metadata()?.len() != out.len() as u64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("{label} must be exactly 32 bytes"),
         ));
     }
-    let mut out = [0u8; sys::MESH_SEED_SIZE];
-    out.copy_from_slice(&scratch[..sys::MESH_SEED_SIZE]);
-    unsafe {
-        sys::mesh_crypto_wipe(scratch.as_mut_ptr(), scratch.len() as u32);
-    }
-    Ok(out)
+    f.read_exact(out)
 }
 
 fn derive_from_root_file(path: &Path) -> io::Result<SigningSeed> {
-    let mut root_arr = read_exact_seed_file(path, ".crypto_seed")?;
-    let seed = SigningSeed::derive_from_root(&root_arr);
-    unsafe {
-        sys::mesh_crypto_wipe(root_arr.as_mut_ptr(), sys::MESH_SEED_SIZE as u32);
-    }
-    Ok(seed)
+    let mut root = SigningSeed::from_bytes([0; sys::MESH_SEED_SIZE]);
+    read_exact_seed_file(path, ".crypto_seed", &mut root.0)?;
+    Ok(SigningSeed::derive_from_root(root.as_bytes()))
 }
 
 fn load_legacy_seed_file(path: &Path) -> io::Result<SigningSeed> {
-    let mut arr = read_exact_seed_file(path, "identity.seed")?;
-    let seed = SigningSeed::from_bytes(arr);
-    unsafe {
-        sys::mesh_crypto_wipe(arr.as_mut_ptr(), sys::MESH_SEED_SIZE as u32);
-    }
+    let mut seed = SigningSeed::from_bytes([0; sys::MESH_SEED_SIZE]);
+    read_exact_seed_file(path, "identity.seed", &mut seed.0)?;
     Ok(seed)
 }
 
-/// Publish a synced seed without exposing a partial file to other stores
-/// sharing the same directory. Never replace an existing identity.
-fn create_or_load_root_seed(path: &Path) -> io::Result<SigningSeed> {
-    let root = SigningSeed::generate().map_err(|e| io::Error::other(e.to_string()))?;
-    match write_staged(path, root.as_bytes(), true, |tmp| {
+/// Prefer an atomic exclusive rename, including on volumes without hard links.
+/// The fallback must also fail if another creator published the seed first.
+fn publish_seed(tmp: &Path, path: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let from = CString::new(tmp.as_os_str().as_bytes())?;
+        let to = CString::new(path.as_os_str().as_bytes())?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                1u32,
+            )
+        };
+        #[cfg(target_vendor = "apple")]
+        let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | libc::EPERM)
+        ) {
+            return Err(err);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileW(from: *const u16, to: *const u16) -> i32;
+        }
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        let (from, to) = (wide(tmp), wide(path));
+        if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
         fs::hard_link(tmp, path)?;
         fs::remove_file(tmp)
-    }) {
+    }
+}
+
+fn create_or_load_root_seed(path: &Path) -> io::Result<SigningSeed> {
+    let root = SigningSeed::generate().map_err(|e| io::Error::other(e.to_string()))?;
+    match write_staged(path, root.as_bytes(), true, |tmp| publish_seed(tmp, path)) {
         Ok(()) => Ok(SigningSeed::derive_from_root(root.as_bytes())),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => derive_from_root_file(path),
         Err(e) => Err(e),
@@ -655,11 +701,18 @@ fn ensure_owned_private_dir(path: &Path) -> io::Result<()> {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true).mode(0o700);
         builder.create(path)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        dir.set_permissions(fs::Permissions::from_mode(0o700))?;
     }
     #[cfg(not(unix))]
     {
         fs::create_dir_all(path)?;
+        #[cfg(windows)]
+        reject_reparse_point(&fs::symlink_metadata(path)?)?;
     }
     Ok(())
 }
@@ -739,7 +792,13 @@ fn write_staged(
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(if secret_perms { 0o600 } else { 0o644 });
     }
-    let mut f = opts.open(&tmp_path)?;
+    let mut f = opts.open(&tmp_path).map_err(|err| {
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            io::Error::other("temporary state filename collision")
+        } else {
+            err
+        }
+    })?;
     let write_res = (|| -> io::Result<()> {
         f.write_all(data)?;
         f.sync_all()?;
@@ -805,6 +864,21 @@ mod tests {
             matches!(create_or_load_root_seed(&path),Err(e) if e.kind() == io::ErrorKind::InvalidData)
         );
         assert_eq!(fs::metadata(path).unwrap().len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_fifo_seed_and_symlinked_private_directory() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(other.path(), &link).unwrap();
+        assert!(DurableStore::open(&link).is_err());
+        let store = DurableStore::open(dir.path()).unwrap();
+        let path = std::ffi::CString::new(store.seed_path().as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        assert!(store.load_or_generate_identity().is_err());
     }
 
     #[cfg(unix)]

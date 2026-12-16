@@ -164,6 +164,12 @@ pub fn sha384(data: &[u8]) -> [u8; sys::MESH_HASH_SIZE] {
 
 pub fn hmac_sha384(key: &[u8], data: &[u8]) -> [u8; sys::MESH_HASH_SIZE] {
     let mut out = [0u8; sys::MESH_HASH_SIZE];
+    hmac_sha384_into(key, data, &mut out);
+    out
+}
+
+/// Write directly into caller-owned storage for sensitive derived keys.
+pub fn hmac_sha384_into(key: &[u8], data: &[u8], out: &mut [u8; sys::MESH_HASH_SIZE]) {
     let dummy = [0u8; 1];
     let kptr = if key.is_empty() {
         dummy.as_ptr()
@@ -180,7 +186,6 @@ pub fn hmac_sha384(key: &[u8], data: &[u8]) -> [u8; sys::MESH_HASH_SIZE] {
     unsafe {
         sys::mesh_crypto_hmac_sha384(out.as_mut_ptr(), kptr, klen, dptr, dlen);
     }
-    out
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -2425,7 +2430,10 @@ impl Drop for Hub {
     fn drop(&mut self) {
         for link in &mut self.links {
             unsafe {
-                sys::mesh_link_wipe(link);
+                sys::mesh_crypto_wipe(
+                    std::ptr::from_mut(link).cast(),
+                    size_of::<sys::mesh_link>() as u32,
+                );
             }
         }
         unsafe {
@@ -2473,6 +2481,28 @@ mod tests {
     #[test]
     fn check_ffi_layouts() {
         unsafe {
+            let state_layout = [
+                size_of::<sys::mesh_cookie_keys>(),
+                align_of::<sys::mesh_cookie_keys>(),
+                size_of::<sys::mesh_rate_bucket>(),
+                align_of::<sys::mesh_rate_bucket>(),
+                size_of::<sys::mesh_send>(),
+                align_of::<sys::mesh_send>(),
+                size_of::<sys::mesh_verify>(),
+                align_of::<sys::mesh_verify>(),
+                size_of::<sys::mesh_slot>(),
+                align_of::<sys::mesh_slot>(),
+                size_of::<sys::mesh_session>(),
+                align_of::<sys::mesh_session>(),
+            ];
+            for (index, expected) in state_layout.into_iter().enumerate() {
+                assert_eq!(
+                    sys::mesh_ffi_state_layout(index),
+                    expected,
+                    "state ABI index {index}"
+                );
+            }
+            assert_eq!(sys::mesh_ffi_state_layout(state_layout.len()), usize::MAX);
             assert_eq!(size_of::<sys::mesh_path>(), sys::mesh_ffi_sizeof_path());
             assert_eq!(align_of::<sys::mesh_path>(), sys::mesh_ffi_alignof_path());
 

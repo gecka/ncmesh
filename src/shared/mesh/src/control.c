@@ -75,6 +75,19 @@ size_t mesh_pb_write_Hints(struct RawHints *src,uint8_t *dst,size_t cap) {
     m.udp=src->udp.items; m.udp_count=src->udp.count;
     if (src->tcp.count>24) return 0;
     m.tcp=src->tcp.items; m.tcp_count=src->tcp.count;
+    size_t left = PTRDIFF_MAX - 4096;
+    for (size_t i=0; i<m.direct_count; i++) {
+        if (m.direct[i].len>left) return 0;
+        left-=m.direct[i].len;
+    }
+    for (size_t i=0; i<m.udp_count; i++) {
+        if (m.udp[i].len>left) return 0;
+        left-=m.udp[i].len;
+    }
+    for (size_t i=0; i<m.tcp_count; i++) {
+        if (m.tcp[i].len>left) return 0;
+        left-=m.tcp[i].len;
+    }
     size_t n=wire_Hints_size(&m);
     if(dst==NULL || n>cap) return n;
     return wire_Hints_encode_at(&m,dst,0);
@@ -350,6 +363,11 @@ size_t mesh_pb_write_Gossip(struct RawGossip *src,uint8_t *dst,size_t cap) {
     wire_Gossip m={0};
     if (src->entries.count>24) return 0;
     m.entries=src->entries.items; m.entries_count=src->entries.count;
+    size_t left = PTRDIFF_MAX - 4096;
+    for (size_t i=0; i<m.entries_count; i++) {
+        if (m.entries[i].len>left) return 0;
+        left-=m.entries[i].len;
+    }
     size_t n=wire_Gossip_size(&m);
     if(dst==NULL || n>cap) return n;
     return wire_Gossip_encode_at(&m,dst,0);
@@ -425,6 +443,19 @@ size_t mesh_pb_write_LinkState(struct RawLinkState *src,uint8_t *dst,size_t cap)
     m.tcp=src->tcp;
     if (src->neighbors.count>24) return 0;
     m.neighbors=src->neighbors.items; m.neighbors_count=src->neighbors.count;
+    size_t left = PTRDIFF_MAX - 4096;
+    if (m.domain.len>left) return 0;
+    left-=m.domain.len;
+    if (m.origin.len>left) return 0;
+    left-=m.origin.len;
+    if (m.udp.len>left) return 0;
+    left-=m.udp.len;
+    if (m.tcp.len>left) return 0;
+    left-=m.tcp.len;
+    for (size_t i=0; i<m.neighbors_count; i++) {
+        if (m.neighbors[i].len>left) return 0;
+        left-=m.neighbors[i].len;
+    }
     size_t n=wire_LinkState_size(&m);
     if(dst==NULL || n>cap) return n;
     return wire_LinkState_encode_at(&m,dst,0);
