@@ -1454,6 +1454,7 @@ version = "0.1.6"
 dependencies = [
  "anyhow",
  "ctor",
+ "nfq",
  "patchbay",
  "rustix",
  "tempfile",
@@ -1600,6 +1601,18 @@ dependencies = [
  "libc",
  "log",
  "tokio",
+]
+
+[[package]]
+name = "nfq"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b36d0d229b49eb06057d61a09d7bcba023e31920530ddd00031d6ce6d256ccfe"
+dependencies = [
+ "bytes",
+ "libc",
+ "rustix",
+ "zerocopy",
 ]
 
 [[package]]

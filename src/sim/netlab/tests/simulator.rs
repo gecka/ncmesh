@@ -996,3 +996,356 @@ async fn udp_loss_fault_drops_and_restores() -> Result<()> {
     }
     Ok(())
 }
+
+async fn run_nft(router: &patchbay::Router, script: &str) -> Result<()> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    use tokio::process::Command;
+
+    let mut cmd = Command::new("nft");
+    cmd.args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = router.as_root().spawn_command(cmd)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(script.as_bytes()).await?;
+    }
+    let out = child.wait_with_output().await?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
+async fn run_cmd(router: &patchbay::Router, program: &str, args: &[&str]) -> Result<()> {
+    use std::process::Stdio;
+    use tokio::process::Command;
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = router.as_root().spawn_command(cmd)?;
+    let out = child.wait_with_output().await?;
+    if !out.status.success() {
+        bail!(
+            "{program} {} failed ({}): {}",
+            args.join(" "),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dpi_capability_probe() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    use patchbay::{IpSupport, Ipv4Net, Lab};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let lab = Lab::builder().label("dpi_capability_probe").build().await?;
+    let inet = lab
+        .add_router("inet")
+        .preset(RouterPreset::PublicV4)
+        .ip_support(IpSupport::V4Only)
+        .downstream_cidr(Ipv4Net::new(Ipv4Addr::new(203, 0, 113, 0), 24)?)
+        .build()
+        .await?;
+    let domestic = lab
+        .add_router("domestic")
+        .upstream(inet.id())
+        .preset(RouterPreset::PublicV4)
+        .ip_support(IpSupport::V4Only)
+        .downstream_cidr(Ipv4Net::new(Ipv4Addr::new(198, 51, 110, 0), 24)?)
+        .build()
+        .await?;
+    let border = lab
+        .add_router("border")
+        .upstream(inet.id())
+        .preset(RouterPreset::PublicV4)
+        .ip_support(IpSupport::V4Only)
+        .downstream_cidr(Ipv4Net::new(Ipv4Addr::new(198, 51, 112, 0), 24)?)
+        .build()
+        .await?;
+    let client = lab
+        .add_device("client")
+        .iface("eth0", domestic.id())
+        .build()
+        .await?;
+    let server = lab
+        .add_device("server")
+        .iface("eth0", border.id())
+        .build()
+        .await?;
+    let server_ip = server.ip().ok_or_else(|| anyhow!("server has no ip"))?;
+
+    let mut report = Vec::new();
+    let mut failures = Vec::new();
+    let mut record = |name: &str, res: Result<String>| match res {
+        Ok(detail) => report.push(format!("PASS {name}: {detail}")),
+        Err(err) => {
+            report.push(format!("FAIL {name}: {err}"));
+            failures.push(format!("{name}: {err}"));
+        }
+    };
+
+    // 1. nftables expression probes (each loaded and deleted independently).
+    let nft_probes: &[(&str, &str)] = &[
+        (
+            "nft_raw_th",
+            "table ip p1 {\n  chain f {\n    type filter hook forward priority -10; policy accept;\n    udp length 168 @th,64,40 0x129d010a20 counter drop\n  }\n}\n",
+        ),
+        (
+            "nft_raw_ih_udp",
+            "table ip p2 {\n  chain f {\n    type filter hook forward priority -10; policy accept;\n    udp length 139 @ih,0,40 0x5a80010a30 counter drop\n  }\n}\n",
+        ),
+        (
+            "nft_raw_ih_tcp",
+            "table ip p3 {\n  chain f {\n    type filter hook forward priority -10; policy accept;\n    tcp dport 443 @ih,0,16 0x1603 ct mark set 0x1 accept\n    tcp dport 443 tcp flags & (syn | fin | rst) == 0 @ih,0,8 0x00-0xff ct mark set 0xdead counter drop\n  }\n}\n",
+        ),
+        (
+            "nft_ct_bytes_packets",
+            "table ip p4 {\n  chain f {\n    type filter hook forward priority -10; policy accept;\n    meta l4proto tcp ct reply bytes > 16384 counter drop\n    meta l4proto udp ct packets > 25 counter drop\n  }\n}\n",
+        ),
+        (
+            "nft_dynamic_timeout_set",
+            "table ip p5 {\n  set resid {\n    type ipv4_addr . ipv4_addr\n    flags dynamic,timeout\n    timeout 10s\n    size 1024\n  }\n  chain f {\n    type filter hook forward priority -10; policy accept;\n    ip saddr . ip daddr @resid drop\n    meta l4proto udp update @resid { ip saddr . ip daddr timeout 10s } drop\n  }\n}\n",
+        ),
+        (
+            "nft_quota_set",
+            "table ip p6 {\n  set qflows {\n    type ipv4_addr . inet_service\n    flags dynamic,timeout\n    timeout 60s\n    size 1024\n  }\n  chain f {\n    type filter hook forward priority -10; policy accept;\n    tcp sport 443 add @qflows { ip daddr . tcp dport quota over 16 kbytes } counter drop\n  }\n}\n",
+        ),
+        (
+            "nft_reject_tcp_reset",
+            "table ip p7 {\n  chain f {\n    type filter hook forward priority -10; policy accept;\n    tcp dport 443 reject with tcp reset\n  }\n}\n",
+        ),
+        (
+            "nft_numgen_random",
+            "table ip p8 {\n  chain f {\n    type filter hook forward priority -10; policy accept;\n    meta l4proto udp numgen random mod 100 < 95 drop\n  }\n}\n",
+        ),
+        (
+            "nft_queue_bypass",
+            "table ip p9 {\n  chain f {\n    type filter hook forward priority -10; policy accept;\n    meta l4proto { tcp, udp } queue flags bypass to 5\n  }\n}\n",
+        ),
+    ];
+    for (idx, (name, script)) in nft_probes.iter().enumerate() {
+        let table = format!("p{}", idx + 1);
+        let res = match run_nft(&border, script).await {
+            Ok(()) => {
+                let _ = run_cmd(&border, "nft", &["delete", "table", "ip", &table]).await;
+                Ok("loaded".to_string())
+            }
+            Err(err) => Err(err),
+        };
+        record(name, res);
+    }
+
+    // 2. End-to-end NFQUEUE verdict test inside border.spawn_thread.
+    let nfq_res: Result<String> = async {
+        const PORT: u16 = 4433;
+        const QNUM: u16 = 5;
+        let script = format!(
+            "table ip dpi_nfq {{\n    chain forward {{\n        type filter hook forward priority -10; policy accept;\n        udp dport {PORT} queue flags bypass to {QNUM}\n    }}\n}}\n"
+        );
+        run_nft(&border, &script).await?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
+        let stop_t = Arc::clone(&stop);
+        let seen_t = Arc::clone(&seen);
+        let dropped_t = Arc::clone(&dropped);
+        let thread = border.spawn_thread(move || -> Result<()> {
+            let mut q = match nfq::Queue::open() {
+                Ok(q) => q,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(anyhow!("Queue::open: {err}")));
+                    return Err(err.into());
+                }
+            };
+            if let Err(err) = q.bind(QNUM) {
+                let _ = ready_tx.send(Err(anyhow!("Queue::bind({QNUM}): {err}")));
+                return Err(err.into());
+            }
+            if let Err(err) = q.set_fail_open(QNUM, true) {
+                let _ = ready_tx.send(Err(anyhow!("set_fail_open: {err}")));
+                return Err(err.into());
+            }
+            q.set_nonblocking(true);
+            let _ = ready_tx.send(Ok(()));
+            while !stop_t.load(Ordering::Relaxed) {
+                match q.recv() {
+                    Ok(mut msg) => {
+                        seen_t.fetch_add(1, Ordering::Relaxed);
+                        let is_drop = msg
+                            .get_payload()
+                            .windows(b"DROP_ME".len())
+                            .any(|w| w == b"DROP_ME");
+                        if is_drop {
+                            dropped_t.fetch_add(1, Ordering::Relaxed);
+                            msg.set_verdict(nfq::Verdict::Drop);
+                        } else {
+                            msg.set_verdict(nfq::Verdict::Accept);
+                        }
+                        q.verdict(msg)?;
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            let _ = q.unbind(QNUM);
+            Ok(())
+        })?;
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|err| anyhow!("NFQUEUE thread did not start: {err}"))??;
+
+        let target = SocketAddr::from((server_ip, PORT));
+        let probe = |payload: &'static [u8]| -> Result<bool> {
+            let (srv_ready_tx, srv_ready_rx) = mpsc::sync_channel(1);
+            let srv = server.clone();
+            let recv_handle = std::thread::spawn(move || -> Result<bool> {
+                srv.run_sync(move || {
+                    let sock = UdpSocket::bind(any(PORT))?;
+                    sock.set_read_timeout(Some(Duration::from_millis(400)))?;
+                    let _ = srv_ready_tx.send(());
+                    let mut buf = [0u8; 64];
+                    match sock.recv_from(&mut buf) {
+                        Ok((n, _)) => Ok(&buf[..n] == payload),
+                        Err(err)
+                            if err.kind() == ErrorKind::WouldBlock
+                                || err.kind() == ErrorKind::TimedOut =>
+                        {
+                            Ok(false)
+                        }
+                        Err(err) => Err(err.into()),
+                    }
+                })
+            });
+            srv_ready_rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|err| anyhow!("server socket did not bind: {err}"))?;
+            client.run_sync(move || {
+                let sock = UdpSocket::bind(any(0))?;
+                sock.send_to(payload, target)?;
+                Ok(())
+            })?;
+            recv_handle
+                .join()
+                .map_err(|_| anyhow!("server thread panicked"))?
+        };
+
+        let allowed = probe(b"ALLOW_ME")?;
+        let blocked = probe(b"DROP_ME")?;
+        stop.store(true, Ordering::Relaxed);
+        thread
+            .join()
+            .map_err(|_| anyhow!("NFQUEUE thread panicked"))??;
+        let bypassed = probe(b"DROP_ME")?;
+        let _ = run_cmd(&border, "nft", &["delete", "table", "ip", "dpi_nfq"]).await;
+
+        if !allowed || blocked || !bypassed {
+            bail!(
+                "unexpected verdicts: allowed={allowed} (want true), blocked={blocked} (want false), bypassed_after_stop={bypassed} (want true), seen={}, dropped={}",
+                seen.load(Ordering::Relaxed),
+                dropped.load(Ordering::Relaxed),
+            );
+        }
+        Ok(format!(
+            "seen={}, dropped={}, bypass_ok=true",
+            seen.load(Ordering::Relaxed),
+            dropped.load(Ordering::Relaxed)
+        ))
+    }
+    .await;
+    record("nfqueue_e2e_verdict", nfq_res);
+
+    // 3. /dev/net/tun open inside border netns (fallback pump check).
+    let tun_res = border.run_sync(|| {
+        let _f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/net/tun")?;
+        Ok("opened /dev/net/tun".to_string())
+    });
+    record("tun_device_open", tun_res);
+
+    // 4. Raw IPv4 socket inside border netns (for spoofed RST injection).
+    let raw_res = border.run_sync(|| {
+        use rustix::net::{AddressFamily, SocketType, ipproto, socket};
+        let _fd = socket(AddressFamily::INET, SocketType::RAW, Some(ipproto::RAW))?;
+        Ok("opened AF_INET SOCK_RAW".to_string())
+    });
+    record("raw_socket_open", raw_res);
+
+    // 5. tc clsact + u32 + action police on a border router interface.
+    let tc_res: Result<String> = async {
+        use std::process::Stdio;
+        use tokio::process::Command;
+
+        let mut list = Command::new("ip");
+        list.args(["-o", "link", "show"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out = border.as_root().spawn_command(list)?.wait_with_output().await?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let iface = text
+            .lines()
+            .filter_map(|line| line.split(':').nth(1))
+            .map(|name| name.trim().split('@').next().unwrap_or("").trim())
+            .find(|name| !name.is_empty() && *name != "lo")
+            .ok_or_else(|| anyhow!("no non-lo interface on border: {text}"))?
+            .to_string();
+        run_cmd(&border, "tc", &["qdisc", "add", "dev", &iface, "clsact"]).await?;
+        let filter_res = run_cmd(
+            &border,
+            "tc",
+            &[
+                "filter",
+                "add",
+                "dev",
+                &iface,
+                "ingress",
+                "protocol",
+                "ip",
+                "u32",
+                "match",
+                "ip",
+                "dst",
+                "198.51.112.0/24",
+                "action",
+                "police",
+                "rate",
+                "128kbit",
+                "burst",
+                "16k",
+                "drop",
+            ],
+        )
+        .await;
+        let _ = run_cmd(&border, "tc", &["qdisc", "del", "dev", &iface, "clsact"]).await;
+        filter_res?;
+        Ok(format!("clsact + u32 + police loaded on {iface}"))
+    }
+    .await;
+    record("tc_clsact_police", tc_res);
+
+    eprintln!("=== DPI CAPABILITY PROBE ===\n{}", report.join("\n"));
+    if !failures.is_empty() {
+        bail!(
+            "host lacks {} DPI capability(ies):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+    Ok(())
+}
