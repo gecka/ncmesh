@@ -448,10 +448,11 @@ impl DpiEngine {
             flow.verdict = VerdictState::Undecided;
         }
 
-        // 5. TCP accept-then-drop (W2): SYN/SYN-ACK pass, first client data drops silently.
+        // 5. TCP accept-then-drop: SYN/SYN-ACK pass, first client data drops silently.
+        // Match by destination port rather than flow direction so mid-session installs
+        // work even if the first observed packet on an existing TCP stream is server->client.
         if let Some(w2) = self.policy.tcp_accept_then_drop.clone()
             && pkt.proto == L4Proto::Tcp
-            && dir == Direction::ClientToServer
             && pkt.dst_port == w2.port
             && (pkt.tcp_flags & (TCP_SYN | TCP_FIN | TCP_RST)) == 0
             && !pkt.payload.is_empty()
