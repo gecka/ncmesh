@@ -1349,3 +1349,466 @@ async fn dpi_capability_probe() -> Result<()> {
     }
     Ok(())
 }
+
+async fn dpi_lab(label: &str) -> Result<(patchbay::Lab, patchbay::Router, Device, Device, Device)> {
+    use patchbay::{IpSupport, Ipv4Net, Lab};
+
+    let lab = Lab::builder().label(label).build().await?;
+    let inet = lab
+        .add_router("inet")
+        .preset(RouterPreset::PublicV4)
+        .ip_support(IpSupport::V4Only)
+        .downstream_cidr(Ipv4Net::new(Ipv4Addr::new(203, 0, 113, 0), 24)?)
+        .build()
+        .await?;
+    let local_r = lab
+        .add_router("local")
+        .upstream(inet.id())
+        .preset(RouterPreset::PublicV4)
+        .ip_support(IpSupport::V4Only)
+        .downstream_cidr(Ipv4Net::new(Ipv4Addr::new(198, 51, 110, 0), 24)?)
+        .build()
+        .await?;
+    let border = lab
+        .add_router("border")
+        .upstream(inet.id())
+        .preset(RouterPreset::PublicV4)
+        .ip_support(IpSupport::V4Only)
+        .downstream_cidr(Ipv4Net::new(Ipv4Addr::new(198, 51, 112, 0), 24)?)
+        .build()
+        .await?;
+    let client = lab
+        .add_device("client")
+        .iface("eth0", local_r.id())
+        .build()
+        .await?;
+    let local_srv = lab
+        .add_device("local-srv")
+        .iface("eth0", local_r.id())
+        .build()
+        .await?;
+    let remote_srv = lab
+        .add_device("remote-srv")
+        .iface("eth0", border.id())
+        .build()
+        .await?;
+    Ok((lab, border, client, local_srv, remote_srv))
+}
+
+/// Starts a single-connection TCP echo listener on `server:port`, connects from `client`,
+/// writes `chunks` sequentially (with optional delay between chunks), and returns whether
+/// all written bytes were echoed back within the read timeout.
+fn tcp_echo_chunks(
+    server: &Device,
+    client: &Device,
+    port: u16,
+    chunks: Vec<Vec<u8>>,
+    gap: Duration,
+) -> Result<bool> {
+    let server_ip = server.ip().ok_or_else(|| anyhow!("server has no ip"))?;
+    let target = SocketAddr::from((server_ip, port));
+    let expected_len: usize = chunks.iter().map(Vec::len).sum();
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let srv = server.clone();
+    let handle = std::thread::spawn(move || -> Result<()> {
+        srv.run_sync(move || {
+            let listener = TcpListener::bind(any(port))?;
+            listener.set_nonblocking(true)?;
+            let _ = ready_tx.send(());
+            let accept_deadline = Instant::now() + Duration::from_secs(3);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        if Instant::now() >= accept_deadline {
+                            return Ok(());
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            };
+            stream.set_nonblocking(false)?;
+            stream.set_read_timeout(Some(Duration::from_millis(800)))?;
+            let mut buf = [0u8; 2048];
+            let mut total = 0usize;
+            while total < expected_len {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let _ = stream.write_all(&buf[..n]);
+                        total += n;
+                    }
+                    Err(err)
+                        if err.kind() == ErrorKind::WouldBlock
+                            || err.kind() == ErrorKind::TimedOut =>
+                    {
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            Ok(())
+        })
+    });
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|err| anyhow!("TCP echo server did not bind: {err}"))?;
+
+    let client_res = client.run_sync(move || -> Result<bool> {
+        let mut stream = match TcpStream::connect_timeout(&target, Duration::from_secs(2)) {
+            Ok(s) => s,
+            Err(_) => return Ok(false),
+        };
+        let _ = stream.set_nodelay(true);
+        stream.set_read_timeout(Some(Duration::from_millis(800)))?;
+        for (idx, chunk) in chunks.iter().enumerate() {
+            if idx > 0 && !gap.is_zero() {
+                std::thread::sleep(gap);
+            }
+            if stream.write_all(chunk).is_err() {
+                return Ok(false);
+            }
+        }
+        let mut got = 0usize;
+        let mut buf = [0u8; 2048];
+        while got < expected_len {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(_) => break,
+            }
+        }
+        Ok(got == expected_len)
+    });
+    let _ = handle.join();
+    client_res
+}
+
+fn udp_send_sequence(
+    server: &Device,
+    client: &Device,
+    port: u16,
+    datagrams: Vec<Vec<u8>>,
+) -> Result<usize> {
+    let server_ip = server.ip().ok_or_else(|| anyhow!("server has no ip"))?;
+    let target = SocketAddr::from((server_ip, port));
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let srv = server.clone();
+    let handle = std::thread::spawn(move || -> Result<usize> {
+        srv.run_sync(move || {
+            let sock = UdpSocket::bind(any(port))?;
+            sock.set_read_timeout(Some(Duration::from_millis(100)))?;
+            let _ = ready_tx.send(());
+            let deadline = Instant::now() + Duration::from_millis(900);
+            let mut count = 0usize;
+            let mut buf = [0u8; 2048];
+            while Instant::now() < deadline {
+                if sock.recv_from(&mut buf).is_ok() {
+                    count += 1;
+                }
+            }
+            Ok(count)
+        })
+    });
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|err| anyhow!("UDP receiver did not bind: {err}"))?;
+    client.run_sync(move || {
+        let sock = UdpSocket::bind(any(0))?;
+        for d in &datagrams {
+            let _ = sock.send_to(d, target);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(())
+    })?;
+    handle
+        .join()
+        .map_err(|_| anyhow!("UDP receiver thread panicked"))?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dpi_non_tls_443_requires_real_tls_and_filters_sni() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    use mesh_netlab::dpi::signatures::sample_mesh_tcp_hello;
+    use mesh_netlab::dpi::tls::build_tls_client_hello;
+    use mesh_netlab::dpi::{DpiHandle, DpiPolicy};
+
+    let (_lab, border, client, local_srv, remote_srv) = dpi_lab("sim_dpi_non_tls_443").await?;
+    let policy = DpiPolicy::for_subnet(Ipv4Addr::new(198, 51, 112, 0), 24)
+        .with_non_tls_443(vec!["blocked.example.test".to_string()], false);
+    let dpi = DpiHandle::install(&border, policy).await?;
+
+    // 1. Valid TLS ClientHello split across 2 TCP segments with allowed SNI -> passes
+    let ok_tls = build_tls_client_hello("allowed.example.test", &["h2"]);
+    let mid = ok_tls.len() / 2;
+    let passed_split = tcp_echo_chunks(
+        &remote_srv,
+        &client,
+        443,
+        vec![ok_tls[..mid].to_vec(), ok_tls[mid..].to_vec()],
+        Duration::from_millis(20),
+    )?;
+    if !passed_split {
+        bail!("split valid TLS ClientHello with allowed SNI was blocked on :443");
+    }
+
+    // 2. Valid TLS ClientHello with blocked SNI -> dropped
+    let bad_sni = build_tls_client_hello("blocked.example.test", &["h2"]);
+    if tcp_echo_chunks(&remote_srv, &client, 443, vec![bad_sni], Duration::ZERO)? {
+        bail!("blocked SNI TLS ClientHello passed on :443");
+    }
+
+    // 3. Fake `16 03 01` garbage -> dropped (proves real TLS parsing)
+    let fake_tls = vec![0x16, 0x03, 0x01, 0x00, 0x20, 0xde, 0xad, 0xbe, 0xef];
+    if tcp_echo_chunks(&remote_srv, &client, 443, vec![fake_tls], Duration::ZERO)? {
+        bail!("fake 16 03 01 prefix passed real TLS-only-443 DPI");
+    }
+
+    // 4. Plaintext mesh TCP Hello on :443 -> dropped; on :8443 -> passes
+    let mesh_tcp = sample_mesh_tcp_hello();
+    if tcp_echo_chunks(
+        &remote_srv,
+        &client,
+        443,
+        vec![mesh_tcp.clone()],
+        Duration::ZERO,
+    )? {
+        bail!("plaintext mesh TCP Hello passed on :443");
+    }
+    if !tcp_echo_chunks(
+        &remote_srv,
+        &client,
+        8443,
+        vec![mesh_tcp.clone()],
+        Duration::ZERO,
+    )? {
+        bail!("plaintext mesh TCP Hello was blocked on non-443 port :8443");
+    }
+
+    // 5. Local-side :443 bypasses border completely -> passes
+    if !tcp_echo_chunks(&local_srv, &client, 443, vec![mesh_tcp], Duration::ZERO)? {
+        bail!("local-side :443 traffic was unexpectedly filtered");
+    }
+
+    let stats = dpi.stop().await?;
+    if stats.tls_valid < 2 || stats.sni_blocked < 1 || stats.tls_rejected < 2 {
+        bail!("unexpected non_tls_443 DPI stats: {stats:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dpi_quic_only_443_decrypts_initial_and_filters_sni() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    use mesh_netlab::dpi::quic::build_quic_v1_initial;
+    use mesh_netlab::dpi::signatures::sample_mesh_hello;
+    use mesh_netlab::dpi::{DpiHandle, DpiPolicy};
+
+    let (_lab, border, client, _local_srv, remote_srv) = dpi_lab("sim_dpi_quic_only_443").await?;
+    let policy = DpiPolicy::for_subnet(Ipv4Addr::new(198, 51, 112, 0), 24)
+        .with_quic_only_443(3, vec!["blocked.example.test".to_string()]);
+    let dpi = DpiHandle::install(&border, policy).await?;
+
+    // 1. Real RFC 9001 encrypted QUIC v1 Initial (allowed SNI) + 7 follow-ups -> 8/8
+    let mut good_flow = vec![build_quic_v1_initial(
+        &[1, 2, 3, 4, 5, 6, 7, 8],
+        "allowed.example.test",
+        &["h3"],
+    )];
+    good_flow.extend((0..7).map(|_| b"quic-short-header".to_vec()));
+    let got_good = udp_send_sequence(&remote_srv, &client, 443, good_flow)?;
+    if got_good != 8 {
+        bail!("valid QUIC v1 Initial flow delivered {got_good}/8 datagrams, expected 8");
+    }
+
+    // 2. Real RFC 9001 encrypted QUIC v1 Initial (blocked SNI) + 5 follow-ups -> 0/6
+    let mut blocked_flow = vec![build_quic_v1_initial(
+        &[9, 8, 7, 6, 5, 4, 3, 2],
+        "blocked.example.test",
+        &["h3"],
+    )];
+    blocked_flow.extend((0..5).map(|_| b"quic-short-header".to_vec()));
+    let got_blocked = udp_send_sequence(&remote_srv, &client, 443, blocked_flow)?;
+    if got_blocked != 0 {
+        bail!("blocked-SNI QUIC v1 Initial delivered {got_blocked}/6 datagrams, expected 0");
+    }
+
+    // 3. Fake `c3 00 00 00 01` + 1200 B garbage + 5 follow-ups -> exactly 3/6 (AEAD rejects fake)
+    let mut fake_init = vec![0xaa; 1200];
+    fake_init[..5].copy_from_slice(&[0xc3, 0x00, 0x00, 0x00, 0x01]);
+    let mut fake_flow = vec![fake_init];
+    fake_flow.extend((0..5).map(|_| b"follow-up".to_vec()));
+    let got_fake = udp_send_sequence(&remote_srv, &client, 443, fake_flow)?;
+    if got_fake != 3 {
+        bail!("fake QUIC header delivered {got_fake}/6 datagrams, expected exactly 3");
+    }
+
+    // 4. Mesh UDP Hello on :443 -> exactly 3/6; on :47620 -> 6/6
+    let hello_flow = vec![sample_mesh_hello(); 6];
+    let got_443 = udp_send_sequence(&remote_srv, &client, 443, hello_flow.clone())?;
+    if got_443 != 3 {
+        bail!("mesh UDP Hello on :443 delivered {got_443}/6 datagrams, expected 3");
+    }
+    let got_alt = udp_send_sequence(&remote_srv, &client, 47620, hello_flow)?;
+    if got_alt != 6 {
+        bail!("mesh UDP Hello on :47620 delivered {got_alt}/6 datagrams, expected 6");
+    }
+
+    let stats = dpi.stop().await?;
+    if stats.quic_valid < 2 || stats.sni_blocked < 1 || stats.quic_rejected < 2 {
+        bail!("unexpected quic_only_443 DPI stats: {stats:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dpi_flow_budget_udp_penalty_and_ip_ban_self_test() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    use mesh_netlab::dpi::{DpiHandle, DpiPolicy, FlowBudgetPolicy, IpBanMode};
+
+    let (_lab, border, client, _local_srv, remote_srv) = dpi_lab("sim_dpi_stateful").await?;
+    let remote_ip = remote_srv
+        .ip()
+        .ok_or_else(|| anyhow!("remote-srv has no ip"))?;
+    let net = (Ipv4Addr::new(198, 51, 112, 0), 24);
+
+    // 1. 16 KB TCP reply budget freezes flow silently, second connection gets fresh budget.
+    let dpi = DpiHandle::install(
+        &border,
+        DpiPolicy::for_subnet(net.0, net.1).with_flow_budget(FlowBudgetPolicy {
+            max_reply_bytes: Some(16_384),
+            max_total_packets: None,
+            apply_tcp: true,
+            apply_udp: false,
+            exempt_sni: vec![],
+        }),
+    )
+    .await?;
+
+    let pull_bytes = |port: u16| -> Result<usize> {
+        let target = SocketAddr::from((remote_ip, port));
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let srv = remote_srv.clone();
+        let h = std::thread::spawn(move || -> Result<()> {
+            srv.run_sync(move || {
+                let listener = TcpListener::bind(any(port))?;
+                listener.set_nonblocking(true)?;
+                let _ = ready_tx.send(());
+                let accept_deadline = Instant::now() + Duration::from_secs(3);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                            if Instant::now() >= accept_deadline {
+                                return Ok(());
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                };
+                stream.set_nonblocking(false)?;
+                let _ = stream.set_nodelay(true);
+                let chunk = [0x55u8; 1000];
+                for _ in 0..40 {
+                    if stream.write_all(&chunk).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(600));
+                Ok(())
+            })
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|err| anyhow!("budget TCP server did not bind: {err}"))?;
+        let res = client.run_sync(move || -> Result<usize> {
+            let mut stream = TcpStream::connect_timeout(&target, Duration::from_secs(2))?;
+            stream.set_read_timeout(Some(Duration::from_millis(600)))?;
+            let mut total = 0usize;
+            let mut buf = [0u8; 2048];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(err)
+                        if err.kind() == ErrorKind::WouldBlock
+                            || err.kind() == ErrorKind::TimedOut =>
+                    {
+                        break;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            Ok(total)
+        });
+        let _ = h.join();
+        res
+    };
+
+    let got1 = pull_bytes(4430)?;
+    let got2 = pull_bytes(4431)?;
+    if !(11_000..=16_384).contains(&got1) || !(11_000..=16_384).contains(&got2) {
+        bail!("16 KB TCP budget delivered {got1} and {got2} bytes (expected 11000..=16384 each)");
+    }
+
+    // 2. UDP 5-packet budget freezes after 5 packets, second socket gets 5.
+    dpi.set_policy(
+        DpiPolicy::for_subnet(net.0, net.1).with_flow_budget(FlowBudgetPolicy {
+            max_reply_bytes: None,
+            max_total_packets: Some(5),
+            apply_tcp: false,
+            apply_udp: true,
+            exempt_sni: vec![],
+        }),
+    );
+    let pkts1 = udp_send_sequence(&remote_srv, &client, 4440, vec![b"pkt".to_vec(); 10])?;
+    let pkts2 = udp_send_sequence(&remote_srv, &client, 4441, vec![b"pkt".to_vec(); 10])?;
+    if pkts1 != 5 || pkts2 != 5 {
+        bail!("5-packet UDP budget delivered {pkts1} and {pkts2} (expected 5 each)");
+    }
+
+    // 3. UDP penalty blocks TCP to the same IP for 2 s, then recovers after silence.
+    dpi.set_policy(
+        DpiPolicy::for_subnet(net.0, net.1).with_udp_penalty(Duration::from_secs(2), true),
+    );
+    let _ = udp_send_sequence(&remote_srv, &client, 4442, vec![b"trigger".to_vec()])?;
+    if tcp_echo_chunks(
+        &remote_srv,
+        &client,
+        4443,
+        vec![b"during-penalty".to_vec()],
+        Duration::ZERO,
+    )? {
+        bail!("TCP succeeded while UDP penalty was active");
+    }
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    if !tcp_echo_chunks(
+        &remote_srv,
+        &client,
+        4444,
+        vec![b"after-penalty".to_vec()],
+        Duration::ZERO,
+    )? {
+        bail!("TCP did not recover after UDP penalty expired");
+    }
+
+    // 4. Directional IP ban drops local->remote UDP while remote->local passes.
+    dpi.set_policy(DpiPolicy::for_subnet(net.0, net.1).with_ip_ban(net, IpBanMode::All));
+    let out_got = udp_send_sequence(&remote_srv, &client, 4445, vec![b"out".to_vec(); 3])?;
+    let in_got = udp_send_sequence(&client, &remote_srv, 4446, vec![b"in".to_vec(); 3])?;
+    if out_got != 0 || in_got != 3 {
+        bail!("directional ip_ban delivered outbound={out_got} (want 0), inbound={in_got} (want 3)");
+    }
+
+    let _ = dpi.stop().await?;
+    Ok(())
+}
