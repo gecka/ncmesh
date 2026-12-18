@@ -1,0 +1,41 @@
+#!/bin/busybox sh
+/bin/busybox mount -t devtmpfs dev /dev
+exec </dev/console >/dev/console 2>&1
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+while read -r m; do insmod "$m" || echo "SPIKE insmod-failed $m"; done < /modules.list
+mode=$(sed -n 's/.*spike=\([a-z]*\).*/\1/p' /proc/cmdline)
+up() { cut -d' ' -f1 /proc/uptime; }
+echo "SPIKE boot mode=$mode uptime=$(up)"
+case "$mode" in
+  net)
+    ip link set lo up
+    ip link set eth0 up
+    ip addr add 203.0.113.2/24 dev eth0
+    ip route add default via 203.0.113.1
+    sleep 1
+    if ping -c 3 -W 2 203.0.113.1; then echo "SPIKE ping-ok"; else echo "SPIKE ping-failed"; fi
+    echo hello-from-guest | nc -u -w 1 203.0.113.1 9000
+    echo "SPIKE udp-sent"
+    ;;
+  suspend)
+    echo "SPIKE sleep-states state=[$(cat /sys/power/state 2>&1)] mem_sleep=[$(cat /sys/power/mem_sleep 2>&1)]"
+    echo "SPIKE before uptime=$(up) date=$(date +%s)"
+    echo "SPIKE suspending"
+    echo mem > /sys/power/state
+    echo "SPIKE resumed rc=$? uptime=$(up) date=$(date +%s)"
+    ;;
+  disk)
+    if mount -t ext4 /dev/vda /state; then echo "SPIKE mounted"; else echo "SPIKE mount-failed"; fi
+    dd if=/dev/urandom of=/state/a bs=4k count=16 2>/dev/null
+    sync
+    echo "SPIKE synced"
+    dd if=/dev/urandom of=/state/b bs=4k count=16 2>/dev/null
+    echo "SPIKE unsynced-written"
+    sleep 60
+    ;;
+esac
+echo "SPIKE done uptime=$(up)"
+poweroff -f
