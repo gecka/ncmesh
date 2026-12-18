@@ -599,19 +599,21 @@ impl DpiEngine {
             }
         }
 
-        // 8. Protocol opener signatures (Probe / Hello / TCP Hello).
+        // 8. Protocol opener signatures (Probe / EnrollProbe / Hello / TCP Hello).
         if let Some(sig) = self.policy.opener_filter.clone()
-            && (!sig.outbound_only || flow.origin_local)
-            && dir == Direction::ClientToServer
+            && (!sig.outbound_only || (flow.origin_local && dir == Direction::ClientToServer))
         {
             let matched = match pkt.proto {
                 L4Proto::Udp => match classify_udp_opener(pkt.payload) {
                     Some(MeshOpener::RelayHello) => sig.drop_udp_hello,
-                    Some(MeshOpener::DirectProbe) => sig.drop_direct_probe,
+                    Some(MeshOpener::DirectProbe | MeshOpener::EnrollProbe) => {
+                        sig.drop_direct_probe
+                    }
                     _ => false,
                 },
                 L4Proto::Tcp => {
-                    sig.drop_tcp_hello
+                    dir == Direction::ClientToServer
+                        && sig.drop_tcp_hello
                         && matches!(
                             classify_tcp_opener(flow.tcp_buf.bytes()),
                             Some(MeshOpener::TcpRelayHello)

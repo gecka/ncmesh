@@ -1121,8 +1121,9 @@ async fn direct_probe_signature_keeps_relay_path() -> Result<()> {
     if !mesh_netlab::enabled() {
         return Ok(());
     }
-    // site-a is Public so peer-a advertises a directly reachable `?direct=` address,
-    // causing direct handshake Probe (160 B) packets to hit site-a's router.
+    // site-a is Public so peer-a advertises a directly reachable `?direct=` address;
+    // peer-b immediately sends a bare direct EnrollProbe/Probe to site-a (0 ms vs 40 ms
+    // relay RTT), which the DPI opener filter matches and kills for the sliding window.
     let plan = Plan::new(
         "direct_probe_signature_keeps_relay_path",
         Kind::Public,
