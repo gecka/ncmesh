@@ -17,8 +17,9 @@ case "$mode" in
     ip route add default via 203.0.113.1
     sleep 1
     if ping -c 3 -W 2 203.0.113.1; then echo "SPIKE ping-ok"; else echo "SPIKE ping-failed"; fi
-    echo hello-from-guest | nc -u -w 1 203.0.113.1 9000
+    nslookup probe.test 203.0.113.1 > /dev/null 2>&1
     echo "SPIKE udp-sent"
+    echo "SPIKE tcp-got [$(nc -w 3 203.0.113.1 9001 < /dev/null)]"
     ;;
   suspend)
     echo "SPIKE sleep-states state=[$(cat /sys/power/state 2>&1)] mem_sleep=[$(cat /sys/power/mem_sleep 2>&1)]"

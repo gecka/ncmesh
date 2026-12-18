@@ -61,11 +61,20 @@ indev ip link set vmtap0 up
 indev ip link set vmbr0 up
 python3 -u - > udp.log 2>&1 <<'P' &
 import socket
+t = socket.socket()
+t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+t.bind(("203.0.113.1", 9001))
+t.listen(1)
+t.settimeout(40)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.bind(("203.0.113.1", 9000))
+s.bind(("203.0.113.1", 53))
 s.settimeout(40)
-data, addr = s.recvfrom(100)
-print("UDP from", addr[0], data.decode().strip())
+data, addr = s.recvfrom(512)
+print("UDP from", addr[0], len(data), "bytes")
+c, peer = t.accept()
+c.sendall(b"reply-from-router\n")
+c.close()
+print("TCP from", peer[0])
 P
 udp=$!
 indev qemu-system-x86_64 -M q35 -accel kvm -cpu host -m 256 -nodefaults -no-reboot -display none \
@@ -78,10 +87,15 @@ kill -9 "$pid" 2>/dev/null
 wait "$pid" 2>/dev/null
 wait "$udp" 2>/dev/null
 if grep -q "SPIKE ping-ok" net.log; then record "guest pings the router through the bridge" PASS ""; else record "guest pings the router through the bridge" FAIL "see net.log"; fi
-if grep -q "UDP from 203.0.113.2 hello-from-guest" udp.log; then
+if grep -q "UDP from 203.0.113.2" udp.log; then
   record "router sees the device address as source" PASS "$(cat udp.log)"
 else
   record "router sees the device address as source" FAIL "$(cat udp.log | tail -1)"
+fi
+if grep -q "TCP from 203.0.113.2" udp.log && grep -q "SPIKE tcp-got \[reply-from-router\]" net.log; then
+  record "tcp both ways between guest and router" PASS ""
+else
+  record "tcp both ways between guest and router" FAIL "$(grep 'tcp-got' net.log)"
 fi
 kill "$dev" 2>/dev/null
 
@@ -139,6 +153,7 @@ else
 fi
 
 failed=0
+for r in "${results[@]}"; do case "$r" in *"|PASS|"*) ;; *) failed=1 ;; esac; done
 {
   echo "## VM spike"
   echo
@@ -147,7 +162,6 @@ failed=0
   for r in "${results[@]}"; do
     IFS='|' read -r name res detail <<< "$r"
     echo "| $name | $res | $detail |"
-    [ "$res" = PASS ] || failed=1
   done
 } | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 exit "$failed"
