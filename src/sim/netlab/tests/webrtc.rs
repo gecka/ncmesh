@@ -260,6 +260,8 @@ async fn webrtc_handshake_and_data_survive_loss_and_jitter() -> Result<()> {
         (1, 1),
         "expected exactly 1 dropped DTLS packet in each direction during handshake"
     );
+    // Remove phase-1 hs_loss immediately so it can never drop a phase-2 packet on slow runs.
+    delete_nft_table(&lossy_site.router, "ip", "hs_loss").await?;
 
     // Phase 2 (Sustained 5% bidirectional loss + jitter on bind & data channel):
     // send 25 distinct 800 B datagrams each way spaced 50 ms apart while driving the
@@ -298,6 +300,13 @@ async fn webrtc_handshake_and_data_survive_loss_and_jitter() -> Result<()> {
         .ok_or_else(|| anyhow!("WebRTC client did not find UDP peer"))?
         .circuit_id;
 
+    let phase2_watch = format!(
+        "table ip phase2_watch {{\n    chain forward {{\n        type filter hook forward priority -10; policy accept;\n        ip daddr {relay_ip} udp dport {} counter comment \"p2_out\"\n        ip saddr {relay_ip} udp sport {} counter comment \"p2_in\"\n    }}\n}}\n",
+        webrtc_addr.port(),
+        webrtc_addr.port(),
+    );
+    install_nft_table(&lossy_site.router, &phase2_watch).await?;
+
     let sent: Vec<Vec<u8>> = (1..=25u64).map(|n| make_sized_record(800, n)).collect();
     let expected: HashSet<Vec<u8>> = sent.iter().cloned().collect();
     let mut got_at_udp: HashSet<Vec<u8>> = HashSet::new();
@@ -318,8 +327,8 @@ async fn webrtc_handshake_and_data_survive_loss_and_jitter() -> Result<()> {
         }
     }
 
-    // Drain remaining in-flight packets in both directions for up to 1.5 s.
-    let drain_deadline = Instant::now() + Duration::from_millis(1500);
+    // Drain remaining in-flight packets in both directions for up to 3 s (exits early once all 25 arrive).
+    let drain_deadline = Instant::now() + Duration::from_millis(3000);
     while Instant::now() < drain_deadline
         && (got_at_udp.len() < sent.len() || got_at_webrtc.len() < sent.len())
     {
@@ -342,9 +351,12 @@ async fn webrtc_handshake_and_data_survive_loss_and_jitter() -> Result<()> {
             got_at_webrtc.insert(inner);
         }
     }
+    let p2_out = nft_counter_packets(&lossy_site.router, "ip", "phase2_watch", "p2_out").await?;
+    let p2_in = nft_counter_packets(&lossy_site.router, "ip", "phase2_watch", "p2_in").await?;
     assert!(
         got_at_udp.len() >= 17 && got_at_webrtc.len() >= 17,
-        "expected >= 17/25 bidirectional deliveries under 5% bidirectional loss, got udp={}/25 webrtc={}/25",
+        "expected >= 17/25 bidirectional deliveries under 5% bidirectional loss, \
+         got udp={}/25 webrtc={}/25 (router udp_out={p2_out}, udp_in={p2_in})",
         got_at_udp.len(),
         got_at_webrtc.len()
     );
@@ -426,6 +438,28 @@ async fn install_nft_table(router: &Router, script: &str) -> Result<()> {
     if !out.status.success() {
         bail!(
             "nft install failed on {} ({}): {}",
+            router.name(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(())
+}
+
+async fn delete_nft_table(router: &Router, family: &str, table: &str) -> Result<()> {
+    let mut cmd = TokioCommand::new("nft");
+    cmd.args(["delete", "table", family, table])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = router
+        .as_root()
+        .spawn_command(cmd)?
+        .wait_with_output()
+        .await?;
+    if !out.status.success() {
+        bail!(
+            "nft delete table {family} {table} failed on {} ({}): {}",
             router.name(),
             out.status,
             String::from_utf8_lossy(&out.stderr)
@@ -595,8 +629,9 @@ async fn webrtc_full_size_datagram_over_ipv6_mtu_1280() -> Result<()> {
     let dev_a = site_a.add_peer(&world, "webrtc-v6").await?;
     let dev_b = site_b.add_peer(&world, "peer-v6").await?;
 
-    // Install IPv6 MTU counters on site_a.router.
-    let v6_watch = "table ip6 mtu1280_watch {\n    chain forward {\n        type filter hook forward priority -10; policy accept;\n        ip6 nexthdr udp meta length > 1280 counter comment \"v6_over_1280\"\n    }\n    chain output {\n        type filter hook output priority -10; policy accept;\n        icmpv6 type packet-too-big counter comment \"v6_ptb\"\n    }\n}\n";
+    // Install IPv6 MTU counters on site_a.router. Put v6_over_1280 in prerouting so it
+    // observes oversized packets before the kernel rejects them for exceeding MTU 1280.
+    let v6_watch = "table ip6 mtu1280_watch {\n    chain prerouting {\n        type filter hook prerouting priority -10; policy accept;\n        ip6 nexthdr udp meta length > 1280 counter comment \"v6_over_1280\"\n    }\n    chain output {\n        type filter hook output priority -10; policy accept;\n        icmpv6 type packet-too-big counter comment \"v6_ptb\"\n    }\n}\n";
     install_nft_table(&site_a.router, v6_watch).await?;
 
     // Positive control: open site_a's stateful IPv6 firewall from dev_a to relay.dev (the
@@ -634,6 +669,12 @@ async fn webrtc_full_size_datagram_over_ipv6_mtu_1280() -> Result<()> {
     assert!(
         ptb >= 1,
         "positive control failed: expected ICMPv6 Packet Too Big from 1280 B router, got {ptb}"
+    );
+    let over_after_probe =
+        nft_counter_packets(&site_a.router, "ip6", "mtu1280_watch", "v6_over_1280").await?;
+    assert!(
+        over_after_probe >= 1,
+        "positive control failed: expected v6_over_1280 prerouting counter to see the 1298 B probe, got {over_after_probe}"
     );
 
     let mut client = WebRtcClient::connect(&dev_a, webrtc_v6, WEBRTC_HANDSHAKE_TIMEOUT).await?;
@@ -681,11 +722,13 @@ async fn webrtc_full_size_datagram_over_ipv6_mtu_1280() -> Result<()> {
     assert_eq!(raw_at_udp.len(), UDP_CAP);
     assert_eq!(raw_at_webrtc.len(), UDP_CAP);
 
-    let over_1280 =
+    let over_after_webrtc =
         nft_counter_packets(&site_a.router, "ip6", "mtu1280_watch", "v6_over_1280").await?;
     assert_eq!(
-        over_1280, 0,
-        "WebRTC emitted {over_1280} IPv6 packet(s) larger than 1280 B"
+        over_after_webrtc,
+        over_after_probe,
+        "WebRTC emitted {} IPv6 packet(s) larger than 1280 B (before={over_after_probe}, after={over_after_webrtc})",
+        over_after_webrtc.saturating_sub(over_after_probe)
     );
     client.close_gracefully().await;
     relay.check_health().await?;

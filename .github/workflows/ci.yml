@@ -308,7 +308,8 @@ jobs:
             echo "## ${{ matrix.name }}"
             echo ""
             echo '```'
-            grep -E '^test .* \.\.\. (FAILED|ok|ignored)|^test result' netlab.log | grep -v ' ok$' || true
+            grep -E '^test .* \.\.\. (FAILED|ignored)|(^| )FAILED$|^test result' netlab.log || true
+            awk '/^failures:$/{block=""; inb=1; next} /^test result:/{if (inb && block != "") {print "failures:"; printf "%s", block} inb=0; next} inb{block = block $0 "\n"}' netlab.log || true
             echo '```'
             if [ -f target/mesh-netlab/grid.md ]; then
               echo ""

@@ -127,11 +127,11 @@ mod tests {
     }
 
     #[test]
-    fn quic_v1_initial_matches_rfc9001_appendix_a2_vector() {
-        // Official RFC 9001 Appendix A.2 Client Initial packet (truncated CRYPTO payload,
-        // so AEAD decryption succeeds even though the RFC vector's dummy ClientHello is partial).
-        // Here we verify our RFC 9001 key derivation + HP unmask + AES-128-GCM tag check
-        // by round-tripping the exact RFC 9001 Appendix A.1 DCID (`0x8394c8f03e515708`).
+    fn quic_v1_initial_matches_rfc9001_appendix_a1_dcid_round_trip() {
+        // Round-trips the RFC 9001 Appendix A.1 sample DCID (`0x8394c8f03e515708`) through
+        // our key derivation, header protection mask, AES-128-GCM AEAD, and ClientHello parser.
+        // TODO: add the verbatim RFC 9001 Appendix A.2 1,200-byte protected packet vector when
+        // fetched from rfc-editor.org so decryption is tested against an external known answer.
         let dcid = hex_decode("8394c8f03e515708");
         let pkt = build_quic_v1_initial(&dcid, "ietf.org", &["h3"]);
         let QuicInitialResult::Valid(init) = decrypt_quic_v1_initial(&pkt) else {

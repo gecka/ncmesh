@@ -62,7 +62,7 @@ pub const LOSS_MOVE: Duration = Duration::from_secs(60);
 /// 25-60% and needs ~22-35 clean samples at 6 s each (132-210 s) to fall below
 /// ~6% so direct wins over the 40 ms relay.
 pub const LOSS_RETURN: Duration = Duration::from_secs(240);
-/// Handshake + first message budget over a 10% bidirectional-loss relay: leaves
+/// Handshake + first message budget over a 10% egress-loss relay: leaves
 /// room for one `MESH_ATTEMPT_MS` (10 s) or `discovery_keepalive_interval` (10 s)
 /// retry across a 14-fragment PQ handshake.
 pub const LOSSY_HANDSHAKE_LIMIT: Duration = Duration::from_secs(25);

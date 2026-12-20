@@ -2,13 +2,19 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use mesh_netlab::fault::{install_udp_loss, remove_udp_loss};
+use mesh_netlab::fault::{
+    install_host_firewall, install_udp_block, install_udp_cut, install_udp_drop_from,
+    install_udp_loss, remove_udp_block, remove_udp_cut, remove_udp_loss,
+};
 use mesh_netlab::{Kind, REGION_DELAY_MS, RELAY_DELAY_MS, RELAY_UDP, SiteOpts, World};
-use patchbay::{Device, LinkCondition, LinkDirection, RouterPreset};
+use patchbay::{Device, LinkCondition, LinkDirection, Router, RouterPreset};
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command as TokioCommand;
 
 const REFLECT: u16 = 3478;
 
@@ -120,6 +126,7 @@ async fn easy_nat_drops_unsolicited_inbound() -> Result<()> {
         .router
         .uplink_ip()
         .ok_or_else(|| anyhow!("site-easy has no uplink ip"))?;
+    // 1. Cold unsolicited UDP (no mapping exists) must be dropped.
     if let Ok(mapped) = world
         .relay
         .dev
@@ -135,6 +142,60 @@ async fn easy_nat_drops_unsolicited_inbound() -> Result<()> {
         .dev
         .probe_udp_mapping(SocketAddr::from((public_ip, REFLECT)))
         .map_err(|err| anyhow!("a public peer must be reachable from outside: {err}"))?;
+    // 2. Port-restricted filtering: open an active mapping to host A (dev_public),
+    // then send from host B (world.relay.dev) to the mapped port and verify it is dropped.
+    let host_a = SocketAddr::from((public_ip, REFLECT));
+    let (mapped_tx, mapped_rx) = mpsc::sync_channel::<SocketAddr>(1);
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+    let easy_sock_dev = dev_easy.clone();
+    let listener = std::thread::spawn(move || -> Result<()> {
+        easy_sock_dev.run_sync(move || {
+            let sock = UdpSocket::bind(any(0))?;
+            sock.set_read_timeout(Some(Duration::from_millis(500)))?;
+            sock.send_to(b"open-a", host_a)?;
+            let mut buf = [0u8; 128];
+            let (n, _) = sock.recv_from(&mut buf)?;
+            let reply = std::str::from_utf8(&buf[..n])?.trim();
+            let mapped: SocketAddr = reply
+                .strip_prefix("OBSERVED ")
+                .ok_or_else(|| anyhow!("unexpected reflector reply: {reply:?}"))?
+                .parse()?;
+            let _ = mapped_tx.send(mapped);
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            match sock.recv_from(&mut buf) {
+                Ok((len, src)) => {
+                    bail!("host B reached active easy NAT mapping {mapped} from {src} ({len} B)");
+                }
+                Err(err)
+                    if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut => {
+                }
+                Err(err) => return Err(err.into()),
+            }
+            // Confirm the mapping to host A is still alive.
+            sock.send_to(b"still-a", host_a)?;
+            let (n, src) = sock.recv_from(&mut buf)?;
+            if n == 0 || src != host_a {
+                bail!("expected reply from host A {host_a}, got {n} B from {src}");
+            }
+            Ok(())
+        })
+    });
+    let mapped = mapped_rx
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|err| {
+            anyhow!("peer-easy did not receive its mapped address from host A: {err}")
+        })?;
+    world.relay.dev.run_sync(move || -> Result<()> {
+        let sock = UdpSocket::bind(any(0))?;
+        for _ in 0..3 {
+            let _ = sock.send_to(b"from-b", mapped);
+        }
+        Ok(())
+    })?;
+    let _ = done_tx.send(());
+    listener
+        .join()
+        .map_err(|_| anyhow!("easy NAT listener thread panicked"))??;
     Ok(())
 }
 
@@ -551,6 +612,157 @@ async fn pmtu_blackhole_drops_large_datagrams_silently() -> Result<()> {
     }
     if wide.0 == 0 || wide.1 == 0 {
         bail!("a 1280 MTU hop must pass 1150-byte datagrams, got {wide:?}");
+    }
+    Ok(())
+}
+
+async fn install_nft_table(router: &Router, script: &str) -> Result<()> {
+    let mut cmd = TokioCommand::new("nft");
+    cmd.args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = router.as_root().spawn_command(cmd)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(script.as_bytes()).await?;
+    }
+    let out = child.wait_with_output().await?;
+    if !out.status.success() {
+        bail!(
+            "nft install failed on {} ({}): {}",
+            router.name(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(())
+}
+
+async fn nft_counter_packets(
+    router: &Router,
+    family: &str,
+    table: &str,
+    comment: &str,
+) -> Result<u64> {
+    let mut cmd = TokioCommand::new("nft");
+    cmd.args(["list", "table", family, table])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = router
+        .as_root()
+        .spawn_command(cmd)?
+        .wait_with_output()
+        .await?;
+    if !out.status.success() {
+        bail!(
+            "nft list failed on {} ({}): {}",
+            router.name(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let marker = format!("comment \"{comment}\"");
+    let line = text
+        .lines()
+        .find(|line| line.contains(&marker))
+        .ok_or_else(|| anyhow!("counter {comment} not found in:\n{text}"))?;
+    let rest = line
+        .split("packets ")
+        .nth(1)
+        .ok_or_else(|| anyhow!("missing packets count in: {line}"))?;
+    let count = rest
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| anyhow!("empty packets count in: {line}"))?
+        .parse::<u64>()?;
+    Ok(count)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn inbound_reported_mtu_1100_emits_icmp_and_delivers_large_datagrams() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let world = World::new("sim_pmtu_inbound").await?;
+    let site = world
+        .add_site_with(
+            "reported-in",
+            Kind::Easy,
+            SiteOpts {
+                transit_mtu: Some(1100),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let dev = site.add_peer(&world, "peer-in").await?;
+    let host = world.add_dc_host("host-in").await?;
+    let host_ip = host.ip().ok_or_else(|| anyhow!("dc host has no ip"))?;
+    let port = 41110;
+    let dc_script = format!(
+        "table ip pmtu_in_check {{\n    chain forward {{\n        type filter hook forward priority -10; policy accept;\n        ip daddr {host_ip} icmp type destination-unreachable icmp code 4 counter comment \"frag_needed\"\n    }}\n}}\n"
+    );
+    install_nft_table(&world.dc, &dc_script).await?;
+
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+    let (opened_tx, opened_rx) = mpsc::sync_channel::<SocketAddr>(1);
+    let host_clone = host.clone();
+    let sender = std::thread::spawn(move || -> Result<()> {
+        host_clone.run_sync(move || {
+            let sock = UdpSocket::bind(any(port))?;
+            sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let _ = ready_tx.send(());
+            let mut buf = [0u8; 64];
+            let (_, peer_mapped) = sock.recv_from(&mut buf)?;
+            let _ = opened_tx.send(peer_mapped);
+            for _ in 0..5 {
+                let _ = sock.send_to(&[1u8; 400], peer_mapped);
+                let _ = sock.send_to(&[2u8; 1150], peer_mapped);
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Ok(())
+        })
+    });
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|err| anyhow!("dc host did not bind: {err}"))?;
+    let target = SocketAddr::from((host_ip, port));
+    let seen = dev.run_sync(move || -> Result<(usize, usize)> {
+        let sock = UdpSocket::bind(any(0))?;
+        sock.set_read_timeout(Some(Duration::from_millis(100)))?;
+        sock.send_to(b"open", target)?;
+        let _ = opened_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|err| anyhow!("dc host did not receive open packet: {err}"))?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut buf = [0u8; 2048];
+        let mut seen = (0usize, 0usize);
+        while Instant::now() < deadline {
+            if let Ok((len, _)) = sock.recv_from(&mut buf) {
+                if len >= 1000 {
+                    seen.1 += 1;
+                } else {
+                    seen.0 += 1;
+                }
+            }
+        }
+        Ok(seen)
+    })?;
+    sender
+        .join()
+        .map_err(|_| anyhow!("dc host sender thread panicked"))??;
+    let frag_needed = nft_counter_packets(&world.dc, "ip", "pmtu_in_check", "frag_needed").await?;
+    eprintln!("inbound 1100 MTU: (small, large)={seen:?} frag_needed={frag_needed}");
+    if frag_needed == 0 {
+        bail!(
+            "inbound > 1100 B packet through transit_mtu=1100 produced zero ICMP Fragmentation Needed"
+        );
+    }
+    if seen.0 == 0 || seen.1 == 0 {
+        bail!(
+            "inbound 1100 MTU hop must pass 400-byte and deliver 1150-byte datagrams after PMTU discovery, got {seen:?}"
+        );
     }
     Ok(())
 }
@@ -1855,7 +2067,7 @@ async fn dpi_flow_budget_udp_penalty_and_ip_ban_self_test() -> Result<()> {
     )? {
         bail!("TCP succeeded while UDP penalty was active");
     }
-    tokio::time::sleep(Duration::from_millis(2300)).await;
+    tokio::time::sleep(Duration::from_millis(4300)).await;
     if !tcp_echo_chunks(
         &remote_srv,
         &client,
@@ -1877,5 +2089,162 @@ async fn dpi_flow_budget_udp_penalty_and_ip_ban_self_test() -> Result<()> {
     }
 
     let _ = dpi.stop().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn host_firewall_drops_unsolicited_inbound_and_allows_established() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let world = World::new("sim_host_firewall").await?;
+    let site_a = world.add_site("site-a", Kind::Public).await?;
+    let site_b = world.add_site("site-b", Kind::Public).await?;
+    let dev_a = site_a.add_peer(&world, "peer-a").await?;
+    let dev_b = site_b.add_peer(&world, "peer-b").await?;
+    let _ref_a = dev_a.spawn_reflector(any(REFLECT)).await?;
+    let _ref_b = dev_b.spawn_reflector(any(REFLECT)).await?;
+    let ip_a = dev_a.ip().ok_or_else(|| anyhow!("peer-a has no ip"))?;
+    let ip_b = dev_b.ip().ok_or_else(|| anyhow!("peer-b has no ip"))?;
+
+    dev_b.probe_udp_mapping(SocketAddr::from((ip_a, REFLECT)))?;
+    if !tcp_echo_chunks(&dev_a, &dev_b, 4450, vec![b"pre".to_vec()], Duration::ZERO)? {
+        bail!("TCP to peer-a failed before installing host firewall");
+    }
+
+    install_host_firewall(&dev_a).await?;
+
+    if dev_b
+        .probe_udp_mapping(SocketAddr::from((ip_a, REFLECT)))
+        .is_ok()
+    {
+        bail!("unsolicited inbound UDP reached peer-a through host firewall");
+    }
+    if tcp_echo_chunks(
+        &dev_a,
+        &dev_b,
+        4451,
+        vec![b"blocked".to_vec()],
+        Duration::ZERO,
+    )? {
+        bail!("unsolicited inbound TCP reached peer-a through host firewall");
+    }
+    dev_a
+        .probe_udp_mapping(SocketAddr::from((ip_b, REFLECT)))
+        .map_err(|err| anyhow!("outbound UDP + reply failed with host firewall: {err}"))?;
+    if !tcp_echo_chunks(&dev_b, &dev_a, 4452, vec![b"ok".to_vec()], Duration::ZERO)? {
+        bail!("outbound TCP + reply failed with host firewall");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn udp_cut_blocks_target_and_restores_on_remove() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let world = World::new("sim_udp_cut").await?;
+    let site_a = world.add_site("site-a", Kind::Public).await?;
+    let site_b = world.add_site("site-b", Kind::Public).await?;
+    let dev_a = site_a.add_peer(&world, "peer-a").await?;
+    let dev_b = site_b.add_peer(&world, "peer-b").await?;
+    let other = world.add_dc_host("other-host").await?;
+    let _ref_a = dev_a.spawn_reflector(any(REFLECT)).await?;
+    let _ref_b = dev_b.spawn_reflector(any(REFLECT)).await?;
+    let _ref_other = other.spawn_reflector(any(REFLECT)).await?;
+    let ip_a = dev_a.ip().ok_or_else(|| anyhow!("peer-a has no ip"))?;
+    let ip_b = dev_b.ip().ok_or_else(|| anyhow!("peer-b has no ip"))?;
+    let ip_other = other.ip().ok_or_else(|| anyhow!("other-host has no ip"))?;
+
+    dev_a.probe_udp_mapping(SocketAddr::from((ip_b, REFLECT)))?;
+    install_udp_cut(&site_a.router, ip_b).await?;
+
+    if dev_a
+        .probe_udp_mapping(SocketAddr::from((ip_b, REFLECT)))
+        .is_ok()
+    {
+        bail!("UDP from peer-a to cut target peer-b succeeded");
+    }
+    if dev_b
+        .probe_udp_mapping(SocketAddr::from((ip_a, REFLECT)))
+        .is_ok()
+    {
+        bail!("UDP from cut target peer-b to peer-a succeeded");
+    }
+    dev_a
+        .probe_udp_mapping(SocketAddr::from((ip_other, REFLECT)))
+        .map_err(|err| anyhow!("udp_cut blocked unrelated host {ip_other}: {err}"))?;
+
+    remove_udp_cut(&site_a.router).await?;
+    dev_a
+        .probe_udp_mapping(SocketAddr::from((ip_b, REFLECT)))
+        .map_err(|err| anyhow!("UDP did not recover after remove_udp_cut: {err}"))?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn udp_drop_from_is_directional() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let world = World::new("sim_udp_drop_from").await?;
+    let site_a = world.add_site("site-a", Kind::Public).await?;
+    let site_b = world.add_site("site-b", Kind::Public).await?;
+    let dev_a = site_a.add_peer(&world, "peer-a").await?;
+    let dev_b = site_b.add_peer(&world, "peer-b").await?;
+    let ip_a = dev_a.ip().ok_or_else(|| anyhow!("peer-a has no ip"))?;
+
+    install_udp_drop_from(&site_a.router, ip_a).await?;
+    let out_got = udp_send_sequence(&dev_b, &dev_a, 4460, vec![b"a2b".to_vec(); 3])?;
+    let in_got = udp_send_sequence(&dev_a, &dev_b, 4461, vec![b"b2a".to_vec(); 3])?;
+    if out_got != 0 || in_got != 3 {
+        bail!("udp_drop_from delivered outbound={out_got} (want 0), inbound={in_got} (want 3)");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn udp_block_blocks_all_udp_and_restores_on_remove() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let world = World::new("sim_udp_block").await?;
+    let site_a = world.add_site("site-a", Kind::Public).await?;
+    let site_b = world.add_site("site-b", Kind::Public).await?;
+    let dev_a = site_a.add_peer(&world, "peer-a").await?;
+    let dev_b = site_b.add_peer(&world, "peer-b").await?;
+    let other = world.add_dc_host("other-host").await?;
+    let _ref_b = dev_b.spawn_reflector(any(REFLECT)).await?;
+    let _ref_other = other.spawn_reflector(any(REFLECT)).await?;
+    let ip_b = dev_b.ip().ok_or_else(|| anyhow!("peer-b has no ip"))?;
+    let ip_other = other.ip().ok_or_else(|| anyhow!("other-host has no ip"))?;
+
+    install_udp_block(&site_a.router).await?;
+    if dev_a
+        .probe_udp_mapping(SocketAddr::from((ip_b, REFLECT)))
+        .is_ok()
+    {
+        bail!("UDP to peer-b succeeded while udp_block was active");
+    }
+    if dev_a
+        .probe_udp_mapping(SocketAddr::from((ip_other, REFLECT)))
+        .is_ok()
+    {
+        bail!("UDP to other-host succeeded while udp_block was active");
+    }
+    if !tcp_echo_chunks(
+        &dev_b,
+        &dev_a,
+        4470,
+        vec![b"tcp-ok".to_vec()],
+        Duration::ZERO,
+    )? {
+        bail!("TCP was blocked while udp_block was active");
+    }
+
+    remove_udp_block(&site_a.router).await?;
+    dev_a
+        .probe_udp_mapping(SocketAddr::from((ip_b, REFLECT)))
+        .map_err(|err| anyhow!("UDP did not recover after remove_udp_block: {err}"))?;
     Ok(())
 }

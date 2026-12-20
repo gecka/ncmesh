@@ -101,6 +101,9 @@ run() {
     fi
     local failed=()
     local spec suite part parts bin
+    local log
+    log="$(mktemp)"
+    trap 'rm -f "${log}"' RETURN
     for spec in "$@"; do
         suite="${spec%%:*}"
         bin="${dir}/tests/${suite}"
@@ -108,22 +111,37 @@ run() {
             echo "no test executable for suite ${suite} in ${dir}/tests" >&2
             exit 2
         fi
-        local names=()
+        local all_names=() names=()
+        mapfile -t all_names < <("${bin}" --list --format terse "${mode[@]}" \
+            | sed -n 's/: test$//p')
+        if [[ "${#all_names[@]}" -eq 0 ]]; then
+            if [[ "${#mode[@]}" -gt 0 ]]; then
+                echo "== ${spec}: 0 ignored tests"
+                continue
+            fi
+            echo "== ${spec}: expected tests, but --list returned 0" >&2
+            failed+=("${spec}")
+            continue
+        fi
         if [[ "${spec}" == *:* ]]; then
             part="${spec#*:}"
             parts="${part#*/}"
             part="${part%/*}"
-            mapfile -t names < <("${bin}" --list --format terse "${mode[@]}" \
-                | sed -n 's/: test$//p' \
+            mapfile -t names < <(printf '%s\n' "${all_names[@]}" \
                 | awk -v part="${part}" -v parts="${parts}" '(NR - 1) % parts == part - 1')
             if [[ "${#names[@]}" -eq 0 ]]; then
-                echo "== ${spec}: no tests"
+                echo "== ${spec}: no tests in shard"
                 continue
             fi
             names=(--exact "${names[@]}")
         fi
         echo "== ${spec}"
-        if ! "${bin}" --test-threads="${NETLAB_THREADS:-1}" "${mode[@]}" "${names[@]}"; then
+        : > "${log}"
+        if ! "${bin}" --test-threads="${NETLAB_THREADS:-1}" "${mode[@]}" "${names[@]}" 2>&1 \
+            | tee "${log}"; then
+            failed+=("${spec}")
+        elif grep -Eq '^test result: ok\. 0 passed; 0 failed;' "${log}"; then
+            echo "== ${spec}: unexpectedly ran 0 tests" >&2
             failed+=("${spec}")
         fi
     done

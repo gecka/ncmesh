@@ -580,14 +580,17 @@ test('lookup timeout, address cap, and unspecified or duplicate IPs are handled'
   });
 
   // Pass 2 (at exact 10 s): unspecified filtered, duplicate collapsed to the single valid IP.
-  const pass2 = new Set(opened.filter(([, s]) => s < 70).map(([u]) => u));
-  assert.deepEqual([...pass2], ['webrtc://192.0.2.1:47621']);
+  // Match exact timestamp (s === 10) so later reconnects before pass 3 do not hide duplicates.
+  const pass2 = opened.filter(([, s]) => s === 10).map(([u]) => u);
+  assert.deepEqual(pass2, ['webrtc://192.0.2.1:47621']);
   assert.equal(opened[0][1], 10);
 
   // Pass 3 (at exact 70 s): 12 distinct valid IPs capped at exact Lookup::max_addresses() === 8.
-  const pass3 = new Set(opened.filter(([, s]) => s >= 70).map(([u]) => u));
-  const expected8 = Array.from({ length: 8 }, (_, i) => `webrtc://192.0.2.${i + 1}:47621`);
-  assert.deepEqual([...pass3].sort(), expected8);
+  // 192.0.2.1 is already tracked from pass 2, so pass 3 opens exactly 192.0.2.2..8 once each.
+  const pass3 = opened.filter(([, s]) => s === 70).map(([u]) => u);
+  const expectedNew7 = Array.from({ length: 7 }, (_, i) => `webrtc://192.0.2.${i + 2}:47621`);
+  assert.deepEqual([...pass3].sort(), expectedNew7);
+  assert.equal(opened.find(([u]) => u === 'webrtc://192.0.2.9:47621'), undefined);
   assert.equal(opened.find(([u]) => u === 'webrtc://192.0.2.2:47621')?.[1], 70);
 });
 
@@ -725,24 +728,28 @@ test('storage write failure aborts handshake and stale counter snapshots are rej
   await assert.rejects(blocked.connect(address, { timeoutMs: 2500 }), /timed out/);
   assert.ok(blockedWrites.length > 0, 'expected handshake to attempt a counter write');
   assert.ok(
-    ![...failing.records.keys()].some((k) => /\.(seq|floor)$/.test(k)),
-    'failed counter write must not be committed',
+    blockedWrites.every((k) => /^peers\/[0-9a-f]{96}\.(seq|floor)$/.test(k)),
+    `unexpected blocked counter keys: ${blockedWrites.join(', ')}`,
   );
-  // Restore storage on the same peer: it must now complete pairing cleanly.
+  // Restore storage on the same peer: it must now complete pairing cleanly and persist the counter.
   failCounters = false;
   const nativeId = await blocked.connect(address, { timeoutMs: 10_000 });
+  assert.ok(
+    blockedWrites.some((k) => failing.records.has(k)),
+    'expected restored storage to persist the counter key after connect',
+  );
   await echo(blocked, nativeId, pattern(256));
   await blocked.close();
 
   // 2. Restoring a rolled-back initiator storage snapshot is rejected by the
-  // responder's persisted replay floor, while the live storage still connects.
-  // Use a second relay for the post-rollback positive control so loopback
-  // per-(ip, node_id) UDP relay slots (cap 2) from earlier sockets never interfere.
-  const relay2 = await startRelay(t);
+  // responder's persisted replay floor, while the live storage still connects
+  // over the exact same relay. Pair and advance counters on `relay`, then move
+  // the reopened responder to a fresh `verifyRelay` so both `stalePeer` and
+  // `liveAfter` share one relay without exceeding the per-(ip, node_id) slot cap (2).
   const storageA = new MemoryStorage();
   const storageB = new MemoryStorage();
-  const peerA = await openPeer(t, [relay, relay2], { storage: storageA });
-  const peerB = await openPeer(t, [relay, relay2], { storage: storageB });
+  const peerA = await openPeer(t, relay, { storage: storageA });
+  const peerB = await openPeer(t, relay, { storage: storageB });
   assert.equal(await peerA.connect(await peerB.privateAddress()), peerB.id);
 
   // Determine which side initiated (holds a .seq record) vs responded (holds .floor).
@@ -768,6 +775,8 @@ test('storage write failure aborts handshake and stale counter snapshots are rej
   const initGone = new Promise((resolve) => { respPeer.ondisconnect = resolve; });
   await initPeer.close();
   await initGone;
+  const respId = respPeer.id;
+  await respPeer.close();
 
   const readCounter = (store, suffix) => Buffer.from(
     [...store.records].find(([k]) => k.endsWith(suffix))[1],
@@ -779,16 +788,22 @@ test('storage write failure aborts handshake and stale counter snapshots are rej
     `expected responder floor (${floorBeforeStale}) >= stale seq + 4 (${staleSeq + 4n})`,
   );
 
+  // Reopen the responder on a fresh relay so stale rejection and positive control share it.
+  const verifyRelay = await startRelay(t);
+  const respVerify = await openPeer(t, verifyRelay, { storage: respLive });
+  assert.equal(respVerify.id, respId);
+
   // Reopen the initiator from the rolled-back snapshot: the responder silently rejects it
   // and its replay floor must not move.
-  const stalePeer = await openPeer(t, relay, { storage: stale });
-  await assert.rejects(stalePeer.connect(`ncmesh://${respPeer.id}`, { timeoutMs: 2500 }), /timed out/);
+  const stalePeer = await openPeer(t, verifyRelay, { storage: stale });
+  await assert.rejects(stalePeer.connect(`ncmesh://${respId}`, { timeoutMs: 2500 }), /timed out/);
   await stalePeer.close();
   assert.equal(readCounter(respLive, '.floor'), floorBeforeStale);
 
-  // Positive control: the un-rolled-back storage still reconnects promptly to the same responder.
-  const liveAfter = await openPeer(t, relay2, { storage: initLive });
-  assert.equal(await liveAfter.connect(`ncmesh://${respPeer.id}`, { timeoutMs: 5000 }), respPeer.id);
+  // Positive control: the un-rolled-back storage still reconnects promptly to the same
+  // responder over the exact same relay used for the stale-snapshot rejection above.
+  const liveAfter = await openPeer(t, verifyRelay, { storage: initLive });
+  assert.equal(await liveAfter.connect(`ncmesh://${respId}`, { timeoutMs: 5000 }), respId);
 });
 
 test('streams support concurrency, half-close, BYOB reads, BufferSource views, and abort', options, async (t) => {
@@ -874,9 +889,12 @@ test('peer API validates inputs, isolates handler errors, and handles disconnect
   listener.close();
   assert.deepEqual(await iterDone, []);
 
-  // Connect timeout to unreachable peer ID rejects without breaking the peer.
+  // Bare peer ID without prior pairing rejects cleanly without breaking the peer.
   const unreachable = `ncmesh://${Buffer.alloc(48, 0xaa).toString('base64url')}`;
-  await assert.rejects(a.connect(unreachable, { timeoutMs: 400 }));
+  await assert.rejects(
+    a.connect(unreachable, { timeoutMs: 400 }),
+    /first pairing requires a private address/,
+  );
 
   // Handler error isolation: throwing inside onmessage must not kill #dispatch().
   const reported = [];
