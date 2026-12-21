@@ -1261,7 +1261,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let peer = peer_id();
+        let peer = NodeId([0x42; sys::MESH_ID_SIZE]);
         let store = DurableStore::open(dir.path()).unwrap();
         store.raise_floor(&peer, 7).unwrap();
         let floor_path = store.peers_dir.join(format!("{peer}.floor"));
@@ -1292,7 +1292,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let peer = peer_id();
+        let peer = NodeId([0x42; sys::MESH_ID_SIZE]);
         let store = DurableStore::open(dir.path()).unwrap();
         let _ = store.reserve_next_seq(&peer).unwrap();
         let _ = store.reserve_next_seq(&peer).unwrap();
