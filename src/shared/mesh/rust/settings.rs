@@ -345,7 +345,9 @@ pub(crate) const fn udp_retry_delay() -> Duration {
 /// `WSAEMSGSIZE` (datagram larger than the buffer), `WSAENETRESET` and
 /// `WSAECONNRESET` (ICMP unreachable for an earlier send).
 #[cfg(windows)]
-pub(crate) const UDP_DATAGRAM_ERRORS: [i32; 3] = [10040, 10052, 10054];
+pub(crate) const fn udp_datagram_errors() -> [i32; 3] {
+    [10040, 10052, 10054]
+}
 
 pub(crate) fn accept_retry_delay(previous: Duration) -> Duration {
     (previous * 2).clamp(Duration::from_millis(50), Duration::from_secs(1))

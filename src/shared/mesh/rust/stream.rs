@@ -568,7 +568,7 @@ pub fn accept_retry_delay(error: io::Error, delay: Duration) -> io::Result<Durat
 pub fn udp_datagram_error(error: &io::Error) -> bool {
     #[cfg(windows)]
     {
-        matches!(error.raw_os_error(), Some(code) if crate::settings::UDP_DATAGRAM_ERRORS.contains(&code))
+        matches!(error.raw_os_error(), Some(code) if crate::settings::udp_datagram_errors().contains(&code))
     }
     #[cfg(not(windows))]
     {
