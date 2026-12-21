@@ -1259,13 +1259,10 @@ mod tests {
         raised.as_ref().unwrap();
         drop(reader);
 
-        let floor = store.load_floor(&peer).unwrap();
-        assert!(floor == 5 || floor == 7, "floor {floor}");
-        if raised.is_ok() {
-            assert_eq!(floor, 7);
-        }
+        let expected = if raised.is_ok() { 7 } else { 5 };
+        assert_eq!(store.load_floor(&peer).unwrap(), expected);
         let on_disk = u64::from_be_bytes(fs::read(&path).unwrap().try_into().unwrap());
-        assert!(on_disk == 5 || on_disk == 7, "disk {on_disk}");
+        assert_eq!(on_disk, expected);
 
         store.raise_floor(&peer, 9).unwrap();
         assert_eq!(store.load_floor(&peer).unwrap(), 9);
@@ -1319,7 +1316,15 @@ mod tests {
 
     #[cfg(windows)]
     fn link_file(target: &Path, link: &Path) {
-        std::os::windows::fs::symlink_file(target, link).unwrap();
+        if let Err(err) = std::os::windows::fs::symlink_file(target, link) {
+            if err.raw_os_error() == Some(1314) {
+                panic!(
+                    "creating Windows file symlink failed with ERROR_PRIVILEGE_NOT_HELD (1314): \
+                     enable Developer Mode or grant SeCreateSymbolicLinkPrivilege: {err}"
+                );
+            }
+            panic!("symlink_file({target:?}, {link:?}) failed: {err}");
+        }
     }
 
     #[cfg(windows)]

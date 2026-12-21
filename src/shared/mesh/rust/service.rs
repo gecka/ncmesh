@@ -5699,7 +5699,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unreachable_port_does_not_stop_the_next_receive() {
-        let receiver = bind_udp("127.0.0.1:0".parse().unwrap()).unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let to = receiver.local_addr().unwrap();
         let closed = {
             let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -5739,13 +5739,13 @@ mod tests {
         let noise = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut durations = Vec::new();
         for round in 0..5u8 {
+            // A fresh address each round: the peer answers a greeting once per address.
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let greeting = cover::greeting(&[round + 1; 8], "mesh.normacore.dev").unwrap();
             noise
                 .send_to(&[0xAB; cover::UDP_DATAGRAM_CAP + 100], to)
                 .await
                 .unwrap();
-            // A fresh address each round: the peer answers a greeting once per address.
-            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let greeting = cover::greeting(&[round + 1; 8], "mesh.normacore.dev").unwrap();
             let started = std::time::Instant::now();
             client.send_to(&greeting[..], to).await.unwrap();
             let mut buf = [0u8; cover::UDP_DATAGRAM_CAP + 1];

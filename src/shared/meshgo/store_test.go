@@ -189,4 +189,46 @@ func TestStoreRustAndGoExcludeEachOther(t *testing.T) {
 	if err := keygen(); err != nil {
 		t.Fatalf("mesh-node keygen after the Go store closed: %v", err)
 	}
+
+	// Reverse direction: mesh-node run holds .store.lock until killed.
+	cmd := exec.Command(node, "run", "--state-dir", root, "--listen", "127.0.0.1:0", "--print-address")
+	cmd.Env = append(os.Environ(), "RUST_LOG=error")
+	cmd.Stderr = os.Stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+	})
+	timer := time.AfterFunc(storeHelperTimeout, func() { cmd.Process.Kill() })
+	reader := bufio.NewReader(stdout)
+	ready := false
+	for {
+		line, readErr := reader.ReadString('\n')
+		if strings.HasPrefix(line, "ADDRESS ") {
+			ready = true
+			break
+		}
+		if readErr != nil {
+			break
+		}
+	}
+	timer.Stop()
+	if !ready {
+		t.Fatal("mesh-node run exited before printing ADDRESS")
+	}
+	if held, _, err := openStore(root, ""); err == nil {
+		held.lock.Close()
+		t.Fatal("Go openStore succeeded while mesh-node run held the store lock")
+	}
+	if err = cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Wait()
+	mustOpenStore(t, root)
 }
