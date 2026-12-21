@@ -364,10 +364,8 @@ pub(super) async fn open_and_handover_udp(
         else {
             continue;
         };
-        let (len, from) = match res {
-            Ok(got) => got,
-            Err(err) if crate::stream::udp_datagram_error(&err) => continue,
-            Err(_) => return None,
+        let Ok((len, from)) = res else {
+            return None;
         };
         if canonicalize_socket_addr(from) != target {
             continue;
