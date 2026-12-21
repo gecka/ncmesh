@@ -302,10 +302,14 @@ These tests run `mesh-node` as the only program in a QEMU/KVM guest with its own
 | `suspend_shorter_than_peer_timeout_keeps_session` | a 5 s suspend: messages resume within 2 s of wake, and 5 s later neither side has closed the session or set up a new one |
 | `suspend_longer_than_peer_timeout_reconnects` | a 30 s suspend: the peer closes the session, then accepts a new one after wake and messages flow both ways |
 | `suspend_past_session_limit_reconnects` | a 200 s suspend, past the 180 s session limit: the pair reconnects after wake |
+| `short_suspend_on_a_direct_path_keeps_the_session` | a 5 s suspend on a direct pair: messages resume within 2 s of wake, neither side closes the session or starts a new one over the next 5 s, and both remain on the direct path |
+| `long_suspend_on_a_direct_path_reconnects` | a 30 s suspend on a direct pair: the peer closes the session, reconnects after wake with messages both ways, and both reach the direct path within `DIRECT_RETURN` |
+| `long_suspend_of_the_accepting_node_reconnects` | a 30 s suspend of the handshake-accepting peer on a relay-only pair and on a direct pair: the peer closes the session and reconnects after wake, and the direct pair reaches the direct path within `DIRECT_RETURN` |
+| `suspend_then_wake_on_another_network` | a 30 s suspend during which the guest's interface is replugged to another `Easy` site; after wake the guest takes the new address and default route, the pair reconnects with messages both ways, peer-b reports the new site's uplink, and both reach the direct path within `DIRECT_RETURN` |
 | `wall_clock_step_does_not_disturb_session` | the clock moves a day forward, then two days back; the direct session holds for 20 s after each step with no `CLOSED` |
 | `nodes_with_skewed_clocks_connect` | one guest boots in 2001 and one in 2040; the pair goes direct |
 
-The suspend tests use a relay-only pair and give the suspended node the handshake-starting role, so the known direct-path and restart failures cannot affect them. Reconnect bounds in this tier are `EXPECT_TIMEOUT`: they measure whether state survives, not how fast a pair reconnects.
+The first three suspend tests use a relay-only pair and give the suspended node the handshake-starting role, so the known direct-path and restart failures cannot affect them; the remaining four suspend tests cover direct paths, the accepting role, and waking on another network. Reconnect bounds in this tier are `EXPECT_TIMEOUT`: they measure whether state survives, not how fast a pair reconnects.
 
 ### Simulator Sanity (`tests/simulator.rs`)
 
