@@ -261,6 +261,10 @@ A restarted node must reach the expected path with no downgrade, no same-tier ch
 | Test | Covers |
 |---|---|
 | `mobile_link_pair_goes_direct` | a `Cgnat` and `Easy` pair with `MOBILE_LINK` (90 ms latency, 20 ms jitter, 512 kbit/s) on one peer reaches and holds a direct path |
+| `short_freeze_keeps_the_session` | a `FREEZE_SHORT` (5 s) `SIGSTOP` on one peer keeps the session on both direct (returning to direct within `DIRECT_RETURN`) and relay-only pairs, with delivery resuming within `RECOVERY_FAST` |
+| `long_freeze_behind_a_short_nat_timeout_recovers` | the handshake-starting peer behind a 30 s NAT UDP timeout is frozen for `FREEZE_LONG` (40 s); the unfrozen peer closes the session, and after thaw both reconnect and return to direct |
+| `long_freeze_of_the_accepting_side_recovers` | the same `FREEZE_LONG` (40 s) freeze behind a 30 s NAT UDP timeout on the handshake-accepting peer |
+| `doze_cycles_keep_delivering_in_every_awake_window` | a relay-only pair undergoes `DOZE_CYCLES` (4) cycles of `DOZE_ASLEEP` (25 s) frozen and `DOZE_AWAKE` (5 s) thawed, delivering both ways in every awake window and holding relay afterward |
 
 ### Storage (`tests/storage.rs`)
 

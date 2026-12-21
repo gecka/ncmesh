@@ -99,6 +99,20 @@ pub const REGION_DELAY_MS: [u32; 3] = [8, 32, 88];
 pub const PUBLIC_BLOCKS: u8 = 8;
 pub const STATE_FS_KIB: u32 = 256;
 
+/// Short app freeze (`SIGSTOP`): under `Liveness::peer_timeout()` (10 s) so
+/// the session must survive, though over the 3 s direct-dead timer (2 s
+/// keepalive + 1 s dead) so a direct pair may briefly fall back to the relay.
+pub const FREEZE_SHORT: Duration = Duration::from_secs(5);
+/// Long app freeze (`SIGSTOP`): over `Liveness::peer_timeout()` (10 s) and over
+/// a 30 s NAT UDP timeout (`SiteOpts::udp_timeouts: Some((20, 30))`).
+pub const FREEZE_LONG: Duration = Duration::from_secs(40);
+/// Awake window between doze freezes (20 test messages at 250 ms).
+pub const DOZE_AWAKE: Duration = Duration::from_secs(5);
+/// Asleep (frozen) duration per doze cycle, over `Liveness::peer_timeout()` (10 s).
+pub const DOZE_ASLEEP: Duration = Duration::from_secs(25);
+/// Number of freeze/thaw cycles in the doze test.
+pub const DOZE_CYCLES: usize = 4;
+
 pub const VM_BOOT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const VM_GUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const VM_MEMORY_MIB: u32 = 256;
