@@ -231,6 +231,10 @@ jobs:
             suites: storage
             threads: 1
             quarantine: false
+          - name: mobile
+            suites: mobile
+            threads: 1
+            quarantine: false
           - name: webrtc
             suites: webrtc
             threads: 1
@@ -252,7 +256,7 @@ jobs:
             # fails only when the lab itself does not run.
             report: true
           - name: parallel trial
-            suites: mesh_netlab smoke harness unrecognised simulator access connectivity faults filtering lifecycle topology webrtc grid
+            suites: mesh_netlab smoke harness unrecognised simulator access connectivity faults filtering lifecycle topology mobile webrtc grid
             threads: 4
             quarantine: true
     steps:

@@ -23,6 +23,7 @@ src/sim/netlab/run.sh --test access
 src/sim/netlab/run.sh --test topology
 src/sim/netlab/run.sh --test filtering
 src/sim/netlab/run.sh --test storage
+src/sim/netlab/run.sh --test mobile
 src/sim/netlab/run.sh --test webrtc
 
 # Record the 9x9 NAT pair grid (81 ordered pairs, about 20 minutes) without failing on mismatches
@@ -255,6 +256,12 @@ IPv6 tests start nodes with `--listen [::]:0` and the relay on `[::]`.
 
 A restarted node must reach the expected path with no downgrade, no same-tier churn and no use of the TCP relay (unless its network blocks UDP). The node that kept running may fall back once while its peer is away; a second downgrade, churn or TCP relay use after the restart is a failure.
 
+### Mobile behaviour (`tests/mobile.rs`)
+
+| Test | Covers |
+|---|---|
+| `mobile_link_pair_goes_direct` | a `Cgnat` and `Easy` pair with `MOBILE_LINK` (90 ms latency, 20 ms jitter, 512 kbit/s) on one peer reaches and holds a direct path |
+
 ### Storage (`tests/storage.rs`)
 
 A node's state directory is mounted as a 256 KiB `tmpfs` inside that node's own mount namespace (`PairOpts::state_fs_a` / `state_fs_b`, `StateFs`). The test fills it until writes fail with `ENOSPC`, frees it, or remounts it read-only. Other nodes and the host do not see the mount.
@@ -322,6 +329,9 @@ These run no mesh code. They prove the simulated network behaves as named, so a 
 | `dpi_non_tls_443_requires_real_tls_and_filters_sni` | border DPI enforces real TLS 1.2/1.3 ClientHello framing on TCP 443 (rejecting plaintext and fake TLS headers) and filters blocked SNI |
 | `dpi_quic_only_443_decrypts_initial_and_filters_sni` | border DPI cryptographically decrypts RFC 9001 QUIC v1 Initial packets (HKDF + header protection + AES-128-GCM) on UDP 443, rejects forged QUIC headers, and filters SNI |
 | `dpi_flow_budget_udp_penalty_and_ip_ban_self_test` | border DPI enforces per-flow reply-byte budgets, sliding per-IP UDP-to-TCP penalties, and directional IP bans on plain sockets |
+| `frozen_node_sends_nothing_and_resumes` | `Node::freeze` stops a peer's egress (aside from kernel ICMPv6 MLDv2/RS) and delivery for 3 s, and `Node::thaw` restores delivery within `RECOVERY_FAST` |
+| `egress_count_follows_sent_packets` | `fault::egress_count` reads `/proc/net/dev` inside the device namespace and tracks sent UDP packets and bytes |
+| `offline_device_passes_nothing_and_returns` | `fault::set_offline` stops UDP probes from receiving replies and `fault::set_online` restores reachability |
 
 ### Stateful & Cryptographic Border Filtering (`tests/filtering.rs`)
 

@@ -91,6 +91,9 @@ pub const MAX_STORED_LINES: usize = 512;
 
 /// MTU of every lab link that no site option narrows.
 pub const LAB_LINK_MTU: u32 = 1500;
+/// Mobile uplink profile: (latency ms, jitter ms, rate kbit/s), matching
+/// `SIM_MOBILE_PROFILE=mobile` in `src/sim/README.md`.
+pub const MOBILE_LINK: (u32, u32, u32) = (90, 20, 512);
 pub const RELAY_DELAY_MS: u32 = 20;
 pub const REGION_DELAY_MS: [u32; 3] = [8, 32, 88];
 pub const PUBLIC_BLOCKS: u8 = 8;
