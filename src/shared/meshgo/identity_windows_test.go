@@ -306,7 +306,10 @@ func TestWindowsStoreRejectsSymlinkedFiles(t *testing.T) {
 			link := func(t *testing.T, target, path string) {
 				t.Helper()
 				if err := os.Symlink(target, path); err != nil {
-					t.Skip("cannot create file symlinks: ", err)
+					if os.Getenv("CI") != "" {
+						t.Fatal("CI must be able to create file symlinks: ", err)
+					}
+					t.Skip("cannot create file symlinks (needs Developer Mode or the symlink privilege): ", err)
 				}
 			}
 			t.Run("Seed", func(t *testing.T) {
