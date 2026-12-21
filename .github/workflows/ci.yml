@@ -375,11 +375,11 @@ jobs:
 
       # One command per step: PowerShell reports only the last command's exit status.
       - name: Test the Rust peer library
-        run: cargo test --locked -p ncmesh --lib
+        run: cargo test --locked --no-fail-fast -p ncmesh --lib
 
       - name: Test the relay
         if: ${{ !cancelled() }}
-        run: cargo test --locked -p mesh-relay
+        run: cargo test --locked --no-fail-fast -p mesh-relay
 
       - name: Test the pure Go peer
         if: ${{ !cancelled() }}
