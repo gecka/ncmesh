@@ -380,6 +380,7 @@ These drive `mesh-relay --webrtc-listen` from an in-namespace WebRTC data-channe
 | `webrtc_passes_plaintext_mesh_opener_dpi_filter` | Border opener DPI blocks plaintext UDP relay `HELLO` (positive control, `opener_blocked >= 1`) while DTLS-encapsulated WebRTC passes |
 | `webrtc_flow_budget_recovers_on_rebind_and_second_relay` | 24-packet per-flow UDP budget freezes a WebRTC flow (`budget_blocked >= 1`); rebinding a fresh source port recovers and failing over to a clean second relay sustains continuous traffic |
 | `webrtc_on_udp_443_blocked_by_quic_only_443_dpi_falls_back_to_alt_port` | Cryptographic QUIC-v1-only DPI on UDP 443 rejects WebRTC (`quic_rejected >= 1`) while WebRTC on alternate port 47621 passes |
+| `webrtc_roam_to_another_network_recovers_on_reconnect` | Replugging a WebRTC client behind `Easy` NAT to a second `Easy` site silences the old connection within `WEBRTC_BLOCKED_TIMEOUT`; a fresh WebRTC connection from the new site binds with the same node ID, reports the new site's uplink IP, resumes bidirectional forwarding (up to 1,200 B `UDP_CAP`), and the relay's logged `webrtc_conns` drops from 2 back to 1 within 20 s (`is` `RECENT_BINDING_REQUEST` 15 s + 3 s idle poll + 2 s margin; observed ~15.6 s) |
 
 ### Harness Self-Tests (`tests/harness.rs`, `tests/unrecognised.rs`, `tests/smoke.rs`)
 

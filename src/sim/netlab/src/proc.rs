@@ -450,9 +450,13 @@ impl Relay {
         if let Some(port) = webrtc_port {
             cmd.arg("--webrtc-listen").arg(format!("{any}:{port}"));
         }
-        cmd.arg("--stats-interval-secs")
-            .arg("0")
-            .args(extra_args)
+        if !extra_args
+            .iter()
+            .any(|arg| *arg == "--stats-interval-secs" || arg.starts_with("--stats-interval-secs="))
+        {
+            cmd.arg("--stats-interval-secs").arg("0");
+        }
+        cmd.args(extra_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = dev
