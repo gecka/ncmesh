@@ -985,6 +985,10 @@ async fn malformed_stun_credentials_and_non_requests_are_rejected() {
     assert_eq!(relay.stop().await.rejected, bad_cases.len() as u64);
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a WebRTC handshake takes about 78 ms in a debug build on Windows (9.5 ms optimized), so the burst cannot outpace the 64 per second limit"
+)]
 #[tokio::test]
 async fn handshake_admission_limit_protects_open_channels_and_recovers() {
     let relay = Relay::start(RelayConfig::default()).await;
