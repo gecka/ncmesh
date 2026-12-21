@@ -1,8 +1,10 @@
 package ncmesh
 
 import (
+	"errors"
 	"net"
 	"runtime"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -27,13 +29,13 @@ func TestDatagramOversizedThenNextIsRead(t *testing.T) {
 	recv.SetReadDeadline(time.Now().Add(5 * time.Second))
 	var b [coverDatagram + 1]byte
 	n, _, err := recv.ReadFromUDPAddrPort(b[:])
-	switch {
-	case err == nil && runtime.GOOS == "windows":
-		t.Fatalf("Windows must report an oversized datagram, got %d bytes", n)
-	case err == nil && n != len(b):
-		t.Fatalf("truncated read of %d bytes, want %d", n, len(b))
-	case err != nil && !datagramError(err):
-		t.Fatalf("socket-level read error: %v", err)
+	if runtime.GOOS == "windows" {
+		// WSAEMSGSIZE, as the standard library's own UDP tests expect on Windows.
+		if !errors.Is(err, syscall.Errno(10040)) {
+			t.Fatalf("oversized datagram: n=%d err=%v, want WSAEMSGSIZE", n, err)
+		}
+	} else if err != nil || n != len(b) {
+		t.Fatalf("oversized datagram: n=%d err=%v, want a read cut to %d bytes", n, err, len(b))
 	}
 	n, _, err = recv.ReadFromUDPAddrPort(b[:])
 	if err != nil || string(b[:n]) != "small" {

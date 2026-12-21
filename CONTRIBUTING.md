@@ -75,9 +75,7 @@ checks creation, repair of inherited and explicitly modified directory permissio
 rejection of junctions and file symlinks, preservation of existing external seed directory
 permissions, stale seed cleanup, and the single-writer lock, including its release when the
 holder is killed. The loopback job runs the `ncmesh` library tests, the `mesh-relay` unit
-and integration tests, and the pure Go peer tests over loopback sockets. The relay's
-handshake admission limit test is ignored on Windows, because handshake setup there is too
-slow to exceed the limit. The job does not run
+and integration tests, and the pure Go peer tests over loopback sockets. The job does not run
 the Go and Rust interoperability tests, the Python and Node bindings, the C proofs or the
 simulators.
 

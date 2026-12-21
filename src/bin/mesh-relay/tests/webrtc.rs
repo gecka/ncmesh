@@ -985,10 +985,6 @@ async fn malformed_stun_credentials_and_non_requests_are_rejected() {
     assert_eq!(relay.stop().await.rejected, bad_cases.len() as u64);
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "a WebRTC handshake takes about 78 ms in a debug build on Windows (9.5 ms optimized), so the burst cannot outpace the 64 per second limit"
-)]
 #[tokio::test]
 async fn handshake_admission_limit_protects_open_channels_and_recovers() {
     let relay = Relay::start(RelayConfig::default()).await;
@@ -1391,4 +1387,39 @@ async fn ipv6_webrtc_listener_forwards_full_size_packets() {
         .await,
     );
     relay.stop().await;
+}
+
+/// One oversized datagram must not delay the answer to the next request.
+/// The listener pauses 100 ms after a receive error, so a request that follows
+/// an oversized datagram waits for it. With the pause at every round, none is
+/// answered in half of it.
+#[cfg(windows)]
+#[tokio::test]
+async fn an_oversized_datagram_does_not_delay_the_stun_answer() {
+    /// Half of the relay's 100 ms socket retry pause.
+    const HALF_RETRY_PAUSE: Duration = Duration::from_millis(50);
+    let relay = Relay::start(RelayConfig::default()).await;
+    let noise = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ufrag = "c".repeat(32);
+    let check = build_stun_packet(0x0001, &format!("{ufrag}:peer"), ufrag.as_bytes(), false);
+    let mut durations = Vec::new();
+    for _ in 0..5 {
+        // Larger than the listener's 2048 byte receive buffer.
+        noise.send_to(&[0xAB; 3000], relay.webrtc).await.unwrap();
+        let started = Instant::now();
+        socket.send_to(&check, relay.webrtc).await.unwrap();
+        let mut buf = [0u8; 256];
+        let (n, _) = timeout(WAIT, socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        durations.push(started.elapsed());
+        assert!(n >= 20, "expected STUN Binding Response");
+    }
+    relay.stop().await;
+    assert!(
+        durations.iter().any(|d| *d < HALF_RETRY_PAUSE),
+        "every answer waited for the receive pause: {durations:?}"
+    );
 }

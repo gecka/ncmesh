@@ -2,14 +2,18 @@ package ncmesh
 
 import (
 	"context"
-	"errors"
 	"net"
 	"net/netip"
 	"os"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 )
+
+// wsaEMsgSize is WSAEMSGSIZE: Windows fails a UDP read for a datagram larger
+// than the buffer. The datagram is consumed, so the next read must follow at once.
+const wsaEMsgSize = syscall.Errno(10040)
 
 func TestWindowsDatagramErrorSkipsRetryDelay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -27,10 +31,7 @@ func TestWindowsDatagramErrorSkipsRetryDelay(t *testing.T) {
 			return 0, netip.AddrPort{}, oversized
 		})
 		if calls != 3 || !time.Now().Equal(start) {
-			t.Fatal("an oversized datagram paused receiving")
-		}
-		if datagramError(errors.New("temporary read failure")) {
-			t.Fatal("unrelated error accepted")
+			t.Fatalf("an oversized datagram paused receiving for %v", time.Since(start))
 		}
 	})
 }
