@@ -86,7 +86,7 @@ On macOS, `run.sh` builds `src/sim/netlab/Dockerfile` and runs the suite inside 
 - The data centre link adds `RELAY_DELAY_MS` (20 ms), so a relayed path is measurably slower than a direct one.
 - Every router has the address of its bridge set when it is made. A Linux bridge otherwise takes the lowest address among its ports, so it would change when a later site joins, and routers already there would send to the old one until their neighbour entry expires: nothing they send arrives for up to a minute.
 - `World::with_regions` adds three region routers with `REGION_DELAY_MS` (8, 32 and 88 ms) and puts the relay in the farthest one. `World::set_region_delay` changes a region's delay during a test.
-- `World::dual_stack` keeps the plain `patchbay` layout, because its IPv6 range is accepted. IPv4 direct paths cannot form in that world.
+- `World::dual_stack` keeps the plain `patchbay` layout, because its IPv6 range is accepted. IPv4 direct paths cannot form in that world. `World::add_nat64_site` wraps `RouterPreset::IspV6`, using `patchbay`'s built-in TUN-based RFC 6145/6146 SIIT translator for `64:ff9b::/96` with `nftables` masquerade on the router's IPv4 uplink (no external `tayga` binary needed).
 
 ## Path Vocabulary
 
@@ -275,6 +275,9 @@ A restarted node must reach the expected path with no downgrade, no same-tier ch
 | `deep_uplink_queue_keeps_the_session` | peer-b sends 1,024-byte messages every 20 ms through a 128 kbit/s egress cap with `netem limit 200` (patchbay's child `tbf` keeps `lat 400ms`) for 30 s; asserts no `CLOSED`, at least 100 messages delivered, and return to `Path::Direct` after clearing the cap |
 | `asymmetric_link_goes_direct` | peer-b with 128 kbit/s egress, 4,000 kbit/s ingress, and 60 ms latency each way reaches and holds `Path::Direct` |
 | `idle_session_stays_within_its_packet_budget` | silent (`send_interval_ms: 3_600_000`) direct and relay-only pairs settle, wait 15 s, then measure egress over `IDLE_WINDOW` (60 s); budgets are `IDLE_DIRECT_MAX_PACKETS` (150) and `IDLE_RELAY_MAX_PACKETS` (120). Observed: direct 123–126 packets (23,294–23,660 B) per peer; relay-only 62–94 packets (10,606–16,010 B) per peer |
+| `nat64_phone_reaches_an_ipv4_peer_through_the_relay` | peer-a on an IPv6-only NAT64 site using `nat64(relay_v4)` and peer-b on an IPv4-only `Home` site using `relay_v4` connect and hold `Path::Relay` for `SETTLE_WINDOW` with zero churn |
+| `nat64_phone_goes_direct_to_a_dual_stack_peer` | peer-a on an IPv6-only NAT64 site and peer-b on a dual-stack `Home` site reach and hold a direct IPv6 path on both sides within `DIRECT_RETURN` |
+| `roam_from_ipv4_wifi_to_nat64_cellular` | peer-a starts on an IPv4-only `Home` site with both `relay_v4` and `nat64(relay_v4)`, settles on `Path::Relay` with an IPv4-only peer-b, then replugs to a NAT64 site; delivery resumes within `RECOVERY_DEFAULT`, the session survives, and both hold `Path::Relay` |
 
 ### Storage (`tests/storage.rs`)
 
@@ -350,6 +353,7 @@ These run no mesh code. They prove the simulated network behaves as named, so a 
 | `frozen_node_sends_nothing_and_resumes` | `Node::freeze` stops a peer's egress (aside from kernel ICMPv6 MLDv2/RS) and delivery for 3 s, and `Node::thaw` restores delivery within `RECOVERY_FAST` |
 | `egress_count_follows_sent_packets` | `fault::egress_count` reads `/proc/net/dev` inside the device namespace and tracks sent UDP packets and bytes |
 | `offline_device_passes_nothing_and_returns` | `fault::set_offline` stops UDP probes from receiving replies and `fault::set_online` restores reachability |
+| `nat64_site_reaches_an_ipv4_host` | a device on `World::add_nat64_site` has no IPv4 address, fails sending to plain IPv4, reaches an IPv4-only host via `nat64(ip)` from the site's IPv4 uplink, and receives the reply |
 
 ### Stateful & Cryptographic Border Filtering (`tests/filtering.rs`)
 
@@ -427,7 +431,6 @@ Expected path for every pair (listener path / dialer path):
 - A handshake replayed against a sequence floor lost in a power cut: needs packet capture and injection.
 - Guest nodes with contact files or IPv6 listeners, and Windows or macOS guests.
 - Port mapping (NAT-PMP, PCP, UPnP): `mesh` has no implementation.
-- NAT64: an IPv6-only node reaching an IPv4-only relay or peer.
 - Direct paths through a hairpinning carrier NAT: `patchbay` 0.8.0 does not deliver a hole punch between two homes behind one carrier NAT even with `hairpin(true)`, checked with plain UDP sockets and no mesh code.
 - Stream traffic through `mesh-node proxy`: needs a station on the far side to accept streams, and no mesh binary provides one.
 - The single-use invite replay test of the earlier suite: private addresses are permanent, so there is nothing to replay.

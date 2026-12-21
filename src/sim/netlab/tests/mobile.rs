@@ -1,20 +1,23 @@
 #![cfg(target_os = "linux")]
 
+use std::net::{IpAddr, SocketAddr};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use mesh_netlab::fault::{
-    egress_count, install_udp_block, remove_udp_block, set_offline, set_online,
+    egress_count, install_udp_block, pin_bridge_addresses, remove_udp_block, set_offline,
+    set_online,
 };
 use mesh_netlab::{
     Checks, DEFAULT_SEND_INTERVAL_MS, DIRECT_RETURN, DOZE_ASLEEP, DOZE_AWAKE, DOZE_CYCLES,
     EXPECT_TIMEOUT, FREEZE_LONG, FREEZE_SHORT, HANDOVER_BLACKOUT, IDLE_DIRECT_MAX_PACKETS,
     IDLE_RELAY_MAX_PACKETS, IDLE_WINDOW, Kind, MOBILE_LINK, Node, NodeArgs, OFFLINE_LONG,
     OFFLINE_SHORT, POLL_INTERVAL, Pair, PairOpts, Path, Plan, RADIO_SPIKE, RADIO_SPIKE_MS,
-    RECOVERY_DEFAULT, RECOVERY_FAST, SETTLE_WINDOW, SiteOpts, lan_ip, watch_health,
+    RECOVERY_DEFAULT, RECOVERY_FAST, SETTLE_WINDOW, Site, SiteOpts, Transport, World, lan_ip,
+    nat64, watch_health,
 };
-use patchbay::{Device, LinkCondition, LinkDirection};
+use patchbay::{Device, IpSupport, LinkCondition, LinkDirection, RouterPreset};
 use tokio::process::Command;
 
 #[ctor::ctor(unsafe)]
@@ -1138,4 +1141,227 @@ async fn idle_session_stays_within_its_packet_budget() -> Result<()> {
         bail!("{}", errors.join("\n\n"));
     }
     Ok(())
+}
+
+async fn ipv4_home_site(world: &World, name: &str) -> Result<Site> {
+    let router = world
+        .lab
+        .add_router(name)
+        .preset(RouterPreset::Home)
+        .ip_support(IpSupport::V4Only)
+        .build()
+        .await?;
+    pin_bridge_addresses(&router).await?;
+    Ok(Site {
+        router,
+        outer: None,
+        udp_blocked: false,
+    })
+}
+
+fn nat64_relay_addr(relay_v4: SocketAddr) -> Result<SocketAddr> {
+    let IpAddr::V4(ip) = relay_v4.ip() else {
+        bail!("expected IPv4 relay address, got {relay_v4}");
+    };
+    Ok(SocketAddr::new(IpAddr::V6(nat64(ip)), relay_v4.port()))
+}
+
+fn direct_family(pair: &Pair) -> Vec<Option<bool>> {
+    [&pair.a, &pair.b]
+        .iter()
+        .map(|node| match node.transports().last() {
+            Some(Transport::Direct(addr)) => Some(addr.is_ipv6()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nat64_phone_reaches_an_ipv4_peer_through_the_relay() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let label = "nat64_phone_ipv4_relay";
+    let world = World::dual_stack(label).await?;
+    let site_a = world.add_nat64_site("site-nat64").await?;
+    let site_b = ipv4_home_site(&world, "site-v4").await?;
+    let dev_a = site_a.add_peer(&world, "peer-a").await?;
+    let dev_b = site_b.add_peer(&world, "peer-b").await?;
+    let relay_v4 = world.relay.udp();
+    let relay_64 = nat64_relay_addr(relay_v4)?;
+    let plan = Plan {
+        dev_a,
+        dev_b,
+        site_a,
+        site_b,
+        world,
+    };
+    let pair = plan
+        .connect(PairOpts {
+            listen_v6: true,
+            relays_a: Some(vec![relay_64]),
+            relays_b: Some(vec![relay_v4]),
+            ..Default::default()
+        })
+        .await?;
+    let mut checks = Checks::new();
+    let (res_a, res_b) = tokio::join!(
+        wait_connected(&pair.a, EXPECT_TIMEOUT),
+        wait_connected(&pair.b, EXPECT_TIMEOUT),
+    );
+    checks.check("peer-a reaches CONNECTED", res_a);
+    checks.check("peer-b reaches CONNECTED", res_b);
+    let settled_at = Instant::now();
+    pair.check_paths(
+        &mut checks,
+        "after connecting through NAT64",
+        Path::Relay,
+        Path::Relay,
+    );
+    pair.hold_from(&mut checks, "holding relay through NAT64", SETTLE_WINDOW)
+        .await;
+    for (node, peer_ip) in [(&pair.a, pair.ip_b), (&pair.b, pair.ip_a)] {
+        let steps = node.steps_since(settled_at, peer_ip);
+        checks.require(steps.churn == 0, || {
+            format!(
+                "{label}: {} had {} same-tier churn step(s) while holding relay; transports={:?}",
+                node.dev.name(),
+                steps.churn,
+                node.transports()
+            )
+        });
+    }
+    pair.check_paths(
+        &mut checks,
+        "after holding relay through NAT64",
+        Path::Relay,
+        Path::Relay,
+    );
+    pair.finish(checks).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nat64_phone_goes_direct_to_a_dual_stack_peer() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let label = "nat64_phone_dual_stack_direct";
+    let world = World::dual_stack(label).await?;
+    let site_a = world.add_nat64_site("site-nat64").await?;
+    let site_b = world.add_v6_site("site-dual", RouterPreset::Home).await?;
+    let dev_a = site_a.add_peer(&world, "peer-a").await?;
+    let dev_b = site_b.add_peer(&world, "peer-b").await?;
+    let relay_v4 = world.relay.udp();
+    let relay_64 = nat64_relay_addr(relay_v4)?;
+    let plan = Plan {
+        dev_a,
+        dev_b,
+        site_a,
+        site_b,
+        world,
+    };
+    let pair = plan
+        .connect(PairOpts {
+            listen_v6: true,
+            relays_a: Some(vec![relay_64]),
+            relays_b: Some(vec![relay_v4]),
+            ..Default::default()
+        })
+        .await?;
+    let mut checks = Checks::new();
+    checks.check(
+        "both sides reach direct over IPv6",
+        pair.reach_within(Path::Direct, DIRECT_RETURN).await,
+    );
+    pair.hold_from(
+        &mut checks,
+        "holding direct from NAT64 to dual-stack",
+        SETTLE_WINDOW,
+    )
+    .await;
+    let family = direct_family(&pair);
+    eprintln!("{label}: direct path over IPv6 per side: {family:?}");
+    checks.require(family.iter().all(|side| *side == Some(true)), || {
+        format!(
+            "{label}: expected direct IPv6 path on both sides, got {family:?} (a={:?} b={:?})",
+            pair.a.transports(),
+            pair.b.transports()
+        )
+    });
+    pair.finish(checks).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn roam_from_ipv4_wifi_to_nat64_cellular() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let label = "roam_ipv4_wifi_to_nat64";
+    let world = World::dual_stack(label).await?;
+    let site_a = ipv4_home_site(&world, "site-wifi-v4").await?;
+    let site_nat64 = world.add_nat64_site("site-cell-nat64").await?;
+    let site_b = ipv4_home_site(&world, "site-peer-v4").await?;
+    let dev_a = site_a.add_peer(&world, "peer-a").await?;
+    let dev_b = site_b.add_peer(&world, "peer-b").await?;
+    let relay_v4 = world.relay.udp();
+    let relay_64 = nat64_relay_addr(relay_v4)?;
+    let plan = Plan {
+        dev_a,
+        dev_b,
+        site_a,
+        site_b,
+        world,
+    };
+    let pair = plan
+        .connect(PairOpts {
+            listen_v6: true,
+            relays_a: Some(vec![relay_v4, relay_64]),
+            relays_b: Some(vec![relay_v4]),
+            ..Default::default()
+        })
+        .await?;
+    let mut checks = Checks::new();
+    pair.settle_on(&mut checks, Path::Relay, Path::Relay)
+        .await?;
+
+    let iface_a = pair
+        .a
+        .dev
+        .default_iface()
+        .ok_or_else(|| anyhow!("peer-a has no default iface"))?;
+    iface_a.replug(site_nat64.router.id()).await?;
+    let roamed = Instant::now();
+
+    let window = RECOVERY_DEFAULT + Duration::from_secs(5);
+    pair.observe(
+        &mut checks,
+        "after roaming from IPv4 Wi-Fi to NAT64 cellular",
+        roamed,
+        window,
+        0.0,
+        RECOVERY_DEFAULT,
+    )
+    .await;
+    let (to_b, to_a) = pair.flows(roamed, roamed + window);
+    eprintln!(
+        "{label}: longest silence after IPv4->NAT64 roam a->b {:?}, b->a {:?}; transports a={:?} b={:?}",
+        to_b.max_gap,
+        to_a.max_gap,
+        pair.a.transports(),
+        pair.b.transports()
+    );
+    pair.check_sessions(&mut checks, "session survives IPv4->NAT64 roam");
+    pair.check_paths(
+        &mut checks,
+        "after IPv4->NAT64 roam",
+        Path::Relay,
+        Path::Relay,
+    );
+    pair.hold_from(
+        &mut checks,
+        "holding relay after IPv4->NAT64 roam",
+        SETTLE_WINDOW,
+    )
+    .await;
+    pair.finish(checks).await
 }

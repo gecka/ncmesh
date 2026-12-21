@@ -13,9 +13,9 @@ use mesh_netlab::fault::{
 };
 use mesh_netlab::{
     Kind, POLL_INTERVAL, PairOpts, Plan, RECOVERY_FAST, REGION_DELAY_MS, RELAY_DELAY_MS, RELAY_UDP,
-    SiteOpts, World,
+    SiteOpts, World, nat64,
 };
-use patchbay::{Device, LinkCondition, LinkDirection, Router, RouterPreset};
+use patchbay::{Device, IpSupport, LinkCondition, LinkDirection, Router, RouterPreset};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command as TokioCommand;
 
@@ -2520,5 +2520,99 @@ async fn offline_device_passes_nothing_and_returns() -> Result<()> {
     set_online(&dev).await?;
     dev.probe_udp_mapping(target)
         .map_err(|err| anyhow!("probe after set_online failed: {err}"))?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nat64_site_reaches_an_ipv4_host() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let world = World::dual_stack("sim_nat64").await?;
+    let nat64_site = world.add_nat64_site("site-nat64").await?;
+    let dev = nat64_site.add_peer(&world, "peer-nat64").await?;
+    if dev.ip().is_some() {
+        bail!("NAT64 device must have no IPv4 address, got {:?}", dev.ip());
+    }
+    let site_wan = nat64_site
+        .router
+        .uplink_ip()
+        .ok_or_else(|| anyhow!("NAT64 site router has no IPv4 uplink address"))?;
+
+    let v4_dc = world
+        .lab
+        .add_router("v4-dc")
+        .preset(RouterPreset::PublicV4)
+        .ip_support(IpSupport::V4Only)
+        .build()
+        .await?;
+    let dc_host = world
+        .lab
+        .add_device("dc-host")
+        .iface("eth0", v4_dc.id())
+        .build()
+        .await?;
+    let dc_host_v4 = dc_host
+        .ip()
+        .ok_or_else(|| anyhow!("IPv4-only dc host has no IPv4 address"))?;
+    if dc_host.ip6().is_some() {
+        bail!(
+            "IPv4-only dc host must have no IPv6 address, got {:?}",
+            dc_host.ip6()
+        );
+    }
+
+    let port = 41700u16;
+    let plain_target = SocketAddr::new(IpAddr::V4(dc_host_v4), port);
+    let plain_send = dev.run_sync(move || -> Result<std::io::Result<usize>> {
+        let sock = UdpSocket::bind(any(0))?;
+        Ok(sock.send_to(b"PLAIN", plain_target))
+    })?;
+    if let Ok(sent) = plain_send {
+        bail!(
+            "sending to plain IPv4 {plain_target} from IPv6-only NAT64 device succeeded ({sent} bytes)"
+        );
+    }
+
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+    let host_clone = dc_host.clone();
+    let server = std::thread::spawn(move || -> Result<SocketAddr> {
+        host_clone.run_sync(move || {
+            let sock = UdpSocket::bind(any(port))?;
+            sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let _ = ready_tx.send(());
+            let mut buf = [0u8; 64];
+            let (n, peer) = sock.recv_from(&mut buf)?;
+            if &buf[..n] != b"PING64" {
+                bail!("unexpected payload {:?}", &buf[..n]);
+            }
+            sock.send_to(b"PONG64", peer)?;
+            Ok(peer)
+        })
+    });
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|err| anyhow!("dc host did not bind UDP port {port}: {err}"))?;
+
+    let nat64_target = SocketAddr::new(IpAddr::V6(nat64(dc_host_v4)), port);
+    let reply = dev.run_sync(move || -> Result<Vec<u8>> {
+        let sock = UdpSocket::bind(any6(0))?;
+        sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+        sock.send_to(b"PING64", nat64_target)?;
+        let mut buf = [0u8; 64];
+        let (n, _) = sock.recv_from(&mut buf)?;
+        Ok(buf[..n].to_vec())
+    });
+    let seen_src = server
+        .join()
+        .map_err(|_| anyhow!("dc host thread panicked"))??;
+    let reply = reply?;
+
+    if seen_src.ip() != IpAddr::V4(site_wan) {
+        bail!("dc host saw NAT64 packet from {seen_src}, expected site uplink {site_wan}");
+    }
+    if reply != b"PONG64" {
+        bail!("unexpected NAT64 reply {reply:?}");
+    }
     Ok(())
 }

@@ -39,7 +39,9 @@ pub use statefs::StateFs;
 #[cfg(target_os = "linux")]
 pub use vm::{IdleVm, Vm, disk_file, disk_file_len, vm_enabled};
 #[cfg(target_os = "linux")]
-pub use world::{Kind, PairOpts, Regions, Site, SiteOpts, World, connect_pair, connect_pair_with};
+pub use world::{
+    Kind, PairOpts, Regions, Site, SiteOpts, World, connect_pair, connect_pair_with, nat64,
+};
 
 #[cfg(target_os = "linux")]
 pub fn enabled() -> bool {
