@@ -550,23 +550,9 @@ async fn webrtc_narrow_mtu_1100_full_size_datagram() -> Result<()> {
         .candidates[0]
         .circuit_id;
 
-    let transit = narrow_site
-        .outer
-        .as_ref()
-        .ok_or_else(|| anyhow!("expected transit router"))?;
-    // patchbay 0.8.0 sets router.mtu() on transit's wan veth without lowering world.inet's
-    // peer veth, causing silent L2 RX drops on inbound packets > 1100 B. Keep transit's wan
-    // at 1500 B so packets from world.inet enter transit at L3 and hit its 1100 B downlink
-    // bridge (br-*), making it a true reported-MTU hop that emits ICMP Fragmentation Needed.
-    transit.run_sync(|| {
-        let status = Command::new("ip")
-            .args(["link", "set", "dev", "wan", "mtu", "1500"])
-            .status()?;
-        if !status.success() {
-            bail!("ip link set dev wan mtu 1500 failed: {status}");
-        }
-        Ok(())
-    })?;
+    // Inbound packets over 1100 B must meet a hop that reports its MTU, so the relay
+    // gets ICMP Fragmentation Needed instead of a silent drop.
+    narrow_site.report_transit_mtu_inbound()?;
     let dc_script = format!(
         "table ip mtu1100_dc {{\n    chain forward {{\n        type filter hook forward priority -10; policy accept;\n        ip saddr {relay_ip} udp sport {} meta length > 1100 counter comment \"relay_oversize\"\n        ip daddr {relay_ip} icmp type destination-unreachable icmp code 4 counter comment \"dc_frag_needed\"\n    }}\n}}\n",
         webrtc_addr.port(),
@@ -633,6 +619,14 @@ async fn webrtc_full_size_datagram_over_ipv6_mtu_1280() -> Result<()> {
     // observes oversized packets before the kernel rejects them for exceeding MTU 1280.
     let v6_watch = "table ip6 mtu1280_watch {\n    chain prerouting {\n        type filter hook prerouting priority -10; policy accept;\n        ip6 nexthdr udp meta length > 1280 counter comment \"v6_over_1280\"\n    }\n    chain output {\n        type filter hook output priority -10; policy accept;\n        icmpv6 type packet-too-big counter comment \"v6_ptb\"\n    }\n}\n";
     install_nft_table(&site_a.router, v6_watch).await?;
+    // site_a's prerouting counter sees only what dev_a sends: an oversized packet towards
+    // dev_a is dropped on site_a's narrow link before any hook. Count what the relay device
+    // emits where it leaves the dc, before any narrow hop.
+    let relay_ip = webrtc_v6.ip();
+    let relay_watch = format!(
+        "table ip6 relay1280_watch {{\n    chain forward {{\n        type filter hook forward priority -10; policy accept;\n        ip6 saddr {relay_ip} meta l4proto udp meta length > 1280 counter comment \"relay_over_1280\"\n    }}\n}}\n"
+    );
+    install_nft_table(&world.dc, &relay_watch).await?;
 
     // Positive control: open site_a's stateful IPv6 firewall from dev_a to relay.dev (the
     // exact path WebRTC traverses), verify a 1000 B reply arrives, then verify a 1250 B UDP
@@ -653,6 +647,17 @@ async fn webrtc_full_size_datagram_over_ipv6_mtu_1280() -> Result<()> {
         .await
         .map_err(|_| anyhow!("IPv6 1000 B positive-control reply timed out"))??;
     assert_eq!(n, fits.len());
+
+    // Positive control for the relay-side counter: an oversized datagram from the relay
+    // device must be counted where it leaves the dc, whatever happens to it later.
+    let relay_oversized = vec![0x6b; 1250];
+    let _ = probe_relay.send_to(&relay_oversized, from_a).await;
+    let relay_over_after_probe =
+        nft_counter_packets(&world.dc, "ip6", "relay1280_watch", "relay_over_1280").await?;
+    assert!(
+        relay_over_after_probe >= 1,
+        "positive control failed: expected relay_over_1280 to count the relay's 1298 B probe, got {relay_over_after_probe}"
+    );
 
     let oversized = vec![0x5a; 1250];
     let _ = probe_a.send_to(&oversized, addr_relay).await;
@@ -727,8 +732,16 @@ async fn webrtc_full_size_datagram_over_ipv6_mtu_1280() -> Result<()> {
     assert_eq!(
         over_after_webrtc,
         over_after_probe,
-        "WebRTC emitted {} IPv6 packet(s) larger than 1280 B (before={over_after_probe}, after={over_after_webrtc})",
+        "the WebRTC client emitted {} IPv6 packet(s) larger than 1280 B (before={over_after_probe}, after={over_after_webrtc})",
         over_after_webrtc.saturating_sub(over_after_probe)
+    );
+    let relay_over_after_webrtc =
+        nft_counter_packets(&world.dc, "ip6", "relay1280_watch", "relay_over_1280").await?;
+    assert_eq!(
+        relay_over_after_webrtc,
+        relay_over_after_probe,
+        "the relay emitted {} IPv6 UDP packet(s) larger than 1280 B (before={relay_over_after_probe}, after={relay_over_after_webrtc})",
+        relay_over_after_webrtc.saturating_sub(relay_over_after_probe)
     );
     client.close_gracefully().await;
     relay.check_health().await?;

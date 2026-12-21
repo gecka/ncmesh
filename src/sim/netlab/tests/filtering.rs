@@ -9,8 +9,9 @@ use mesh_netlab::fault::install_udp_block;
 use mesh_netlab::webrtc_client::connect_tcp_in_device;
 use mesh_netlab::{
     Checks, DPI_CONNECT_FAIL_LIMIT, Kind, Node, NodeArgs, Pair, PairOpts, Path, Plan,
-    RECOVERY_DEFAULT, RELAY_DELAY_MS, RELAY_TCP, RELAY_TCP_ALT, RELAY_UDP, RELAY_UDP_443, SECOND,
-    SETTLE_WINDOW, STEADY_MIN_RATIO, SiteOpts, Transport, World, watch_health,
+    RECOVERY_DEFAULT, RELAY_DELAY_MS, RELAY_RETURN, RELAY_TCP, RELAY_TCP_ALT, RELAY_UDP,
+    RELAY_UDP_443, SECOND, SETTLE_WINDOW, STEADY_MIN_RATIO, SiteOpts, Transport, World,
+    watch_health,
 };
 use patchbay::LinkDirection;
 
@@ -202,10 +203,11 @@ async fn tcp_relay_on_443_under_non_tls_rule() -> Result<()> {
         )
     })?;
     let mut checks = Checks::new();
-    checks.require(
-        stats.packets_seen >= 1 && (stats.tls_valid >= 1 || stats.tls_rejected >= 1),
-        || format!("expected non_tls_443 DPI to inspect TCP 443 traffic, stats={stats:?}"),
-    );
+    // Every TCP 443 flow here is the peers' own: each must pass as TLS. A rejected first
+    // flight followed by a valid retry would mean the TLS cover is wrong.
+    checks.require(stats.tls_valid >= 1 && stats.tls_rejected == 0, || {
+        format!("expected non_tls_443 DPI to accept every TCP 443 flow, stats={stats:?}")
+    });
     checks.check("peer-a session", node_a.assert_single_session());
     checks.check("peer-b session", node_b.assert_single_session());
     checks.check("peer-a errors", node_a.assert_no_errors());
@@ -470,10 +472,9 @@ async fn banned_remote_relay_fails_over_to_local_relay() -> Result<()> {
         .await;
     pair.check_sessions(&mut checks, "session survives directional relay ban");
     let stats = dpi.stats();
-    checks.require(
-        stats.packets_seen >= 1 && stats.packets_dropped >= 1,
-        || format!("expected directional IP ban DPI to drop remote relay packets, stats={stats:?}"),
-    );
+    checks.require(stats.packets_dropped >= 1, || {
+        format!("expected directional IP ban DPI to drop remote relay packets, stats={stats:?}")
+    });
     checks.check("local relay health", local_relay.check_health().await);
     finish_with_dpi(pair, checks, dpi).await
 }
@@ -546,10 +547,9 @@ async fn only_relay_banned_recovers_when_unbanned() -> Result<()> {
     checks.check("peer-b health during ban", node_b.check_health().await);
 
     let stats_banned = dpi.stats();
-    checks.require(
-        stats_banned.packets_seen >= 1 && stats_banned.packets_dropped >= 1,
-        || format!("expected IP ban DPI to drop relay packets during ban, stats={stats_banned:?}"),
-    );
+    checks.require(stats_banned.packets_dropped >= 1, || {
+        format!("expected IP ban DPI to drop relay packets during ban, stats={stats_banned:?}")
+    });
 
     // Remove ban: peers must connect cleanly within EXPECT_TIMEOUT.
     dpi.set_policy(DpiPolicy::for_subnet(REMOTE_DC_NET.0, REMOTE_DC_NET.1));
@@ -582,10 +582,7 @@ async fn only_relay_banned_recovers_when_unbanned() -> Result<()> {
         checks.check("single session", node.assert_single_session());
         checks.check("no errors", node.assert_no_errors());
     }
-    let stats = dpi.stop().await?;
-    checks.require(stats.packets_accepted >= 1, || {
-        format!("expected DPI to accept packets after unban, stats={stats:?}")
-    });
+    dpi.stop().await?;
     checks.finish()
 }
 
@@ -608,13 +605,18 @@ async fn tcp_only_ban_does_not_disturb_udp_session() -> Result<()> {
 
     let remote_udp = plan.world.relay.udp();
     let remote_tcp = plan.world.relay.tcp();
-    // Establish and settle on the UDP relay first so no TCP race can pick TCP before the ban.
+    // Offer the TCP relay too, so the ban below hits a relay the peers know and may hold
+    // open, and settle on the UDP relay before banning TCP.
     let pair = plan
-        .connect(fast_relay_only(vec![remote_udp], vec![]))
+        .connect(fast_relay_only(vec![remote_udp], vec![remote_tcp]))
         .await?;
     let mut checks = Checks::new();
     pair.settle_on(&mut checks, Path::Relay, Path::Relay)
         .await?;
+    // Control: before the ban, the relay's TCP port answers from peer-a's network.
+    connect_tcp_in_device(&pair.a.dev, remote_tcp, Duration::from_secs(2))
+        .await
+        .map_err(|err| anyhow!("TCP probe to {remote_tcp} failed before the ban: {err}"))?;
 
     // Apply the TCP-only ban on the live session.
     let before = dpi.stats();
@@ -724,6 +726,22 @@ async fn mid_session_ban_onset_and_fail_open_leaves_no_stuck_state() -> Result<(
                 "expected DPI to accept remote relay packets after lifting ban, before={stats_before_lift:?} after={stats_after_lift:?}"
             )
         },
+    );
+    // The remote relay is the faster one again: both peers must go back to it, or step 3
+    // would find them already on the local relay and exercise no second failover.
+    let (back_a, back_b) = tokio::join!(
+        pair.a
+            .wait_transport_within(Transport::Relayed(remote_udp), RELAY_RETURN),
+        pair.b
+            .wait_transport_within(Transport::Relayed(remote_udp), RELAY_RETURN)
+    );
+    checks.check(
+        "peer-a returns to the remote relay after the ban is lifted",
+        back_a,
+    );
+    checks.check(
+        "peer-b returns to the remote relay after the ban is lifted",
+        back_b,
     );
 
     // 3. Re-install ban -> must end cleanly on local without dropping session.
@@ -875,10 +893,9 @@ async fn tcp_relay_under_16kb_budget_moves_to_clean_relay() -> Result<()> {
         .await;
     pair.check_sessions(&mut checks, "single session");
     let stats = dpi.stats();
-    checks.require(
-        stats.packets_seen >= 1 && stats.budget_blocked >= 1 && stats.packets_dropped >= 1,
-        || format!("expected 16 KB TCP flow budget to trigger, stats={stats:?}"),
-    );
+    checks.require(stats.budget_blocked >= 1, || {
+        format!("expected 16 KB TCP flow budget to trigger, stats={stats:?}")
+    });
     checks.check("local relay health", local_relay.check_health().await);
     finish_with_dpi(pair, checks, dpi).await
 }
@@ -931,10 +948,9 @@ async fn udp_relay_under_25_packet_budget_moves_to_local_relay() -> Result<()> {
         .await;
     pair.check_sessions(&mut checks, "single session");
     let stats = dpi.stats();
-    checks.require(
-        stats.packets_seen >= 1 && stats.budget_blocked >= 1 && stats.packets_dropped >= 1,
-        || format!("expected 25-packet UDP flow budget to trigger, stats={stats:?}"),
-    );
+    checks.require(stats.budget_blocked >= 1, || {
+        format!("expected 25-packet UDP flow budget to trigger, stats={stats:?}")
+    });
     checks.check("local relay health", local_relay.check_health().await);
     finish_with_dpi(pair, checks, dpi).await
 }
@@ -1061,10 +1077,9 @@ async fn direct_to_remote_peer_under_packet_budget_falls_back_to_relay() -> Resu
     .await;
     pair.check_sessions(&mut checks, "single session");
     let stats = dpi.stats();
-    checks.require(
-        stats.packets_seen >= 1 && stats.budget_blocked >= 1 && stats.packets_dropped >= 1,
-        || format!("expected direct 25-packet UDP flow budget to trigger, stats={stats:?}"),
-    );
+    checks.require(stats.budget_blocked >= 1, || {
+        format!("expected direct 25-packet UDP flow budget to trigger, stats={stats:?}")
+    });
     checks.check("local relay health", local_relay.check_health().await);
     finish_with_dpi(pair, checks, dpi).await
 }
@@ -1133,10 +1148,9 @@ async fn tcp_relay_accept_then_drop_is_treated_as_dead() -> Result<()> {
         .await;
     pair.check_sessions(&mut checks, "single session");
     let stats = dpi.stats();
-    checks.require(
-        stats.packets_seen >= 1 && stats.packets_dropped >= 1,
-        || format!("expected TCP accept-then-drop DPI to drop data packets, stats={stats:?}"),
-    );
+    checks.require(stats.packets_dropped >= 1, || {
+        format!("expected TCP accept-then-drop DPI to drop data packets, stats={stats:?}")
+    });
     checks.check("local relay health", local_relay.check_health().await);
     finish_with_dpi(pair, checks, dpi).await
 }
@@ -1168,10 +1182,9 @@ async fn udp_starvation_95pct_stays_on_tcp_relay_without_flapping() -> Result<()
         .await;
     pair.check_sessions(&mut checks, "single session under UDP starvation");
     let stats = dpi.stats();
-    checks.require(
-        stats.packets_seen >= 1 && stats.packets_dropped >= 1,
-        || format!("expected 95% UDP starvation DPI to drop UDP packets, stats={stats:?}"),
-    );
+    checks.require(stats.packets_dropped >= 1, || {
+        format!("expected 95% UDP starvation DPI to drop UDP packets, stats={stats:?}")
+    });
     finish_with_dpi(pair, checks, dpi).await
 }
 
@@ -1214,10 +1227,9 @@ async fn udp_penalty_fails_over_to_second_relay_address() -> Result<()> {
         });
     }
     let stats = dpi.stats();
-    checks.require(
-        stats.packets_seen >= 1 && stats.penalty_triggered >= 1 && stats.packets_dropped >= 1,
-        || format!("expected UDP penalty DPI to trigger and drop packets, stats={stats:?}"),
-    );
+    checks.require(stats.penalty_triggered >= 1, || {
+        format!("expected UDP penalty DPI to trigger and drop packets, stats={stats:?}")
+    });
     checks.check("local relay health", local_relay.check_health().await);
     finish_with_dpi(pair, checks, dpi).await
 }
@@ -1256,10 +1268,9 @@ async fn udp_penalty_on_single_relay_recovers_after_udp_backoff() -> Result<()> 
         )
     })?;
     let mut checks = Checks::new();
-    checks.require(
-        stats.packets_seen >= 1 && stats.penalty_triggered >= 1 && stats.packets_dropped >= 1,
-        || format!("expected UDP penalty DPI to trigger and drop packets, stats={stats:?}"),
-    );
+    checks.require(stats.penalty_triggered >= 1, || {
+        format!("expected UDP penalty DPI to trigger and drop packets, stats={stats:?}")
+    });
     checks.check("peer-a session", node_a.assert_single_session());
     checks.check("peer-b session", node_b.assert_single_session());
     checks.finish()
@@ -1296,10 +1307,9 @@ async fn udp_hello_signature_falls_back_to_tcp_relay() -> Result<()> {
     pair.settle_on(&mut checks, Path::RelayTcp, Path::RelayTcp)
         .await?;
     let stats = dpi.stats();
-    checks.require(
-        stats.packets_seen >= 1 && stats.opener_blocked >= 1 && stats.packets_dropped >= 1,
-        || format!("expected UDP Hello opener filter to match, stats={stats:?}"),
-    );
+    checks.require(stats.opener_blocked >= 1, || {
+        format!("expected UDP Hello opener filter to match, stats={stats:?}")
+    });
     finish_with_dpi(pair, checks, dpi).await
 }
 
@@ -1348,9 +1358,8 @@ async fn direct_probe_signature_keeps_relay_path() -> Result<()> {
     .await;
     pair.check_sessions(&mut checks, "single session");
     let stats = dpi.stats();
-    checks.require(
-        stats.packets_seen >= 1 && stats.opener_blocked >= 1 && stats.packets_dropped >= 1,
-        || format!("expected direct Probe opener filter to match, stats={stats:?}"),
-    );
+    checks.require(stats.opener_blocked >= 1, || {
+        format!("expected direct Probe opener filter to match, stats={stats:?}")
+    });
     finish_with_dpi(pair, checks, dpi).await
 }

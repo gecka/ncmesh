@@ -153,11 +153,11 @@ fn ensure_disk(state_dir: &Path) -> Result<PathBuf> {
     Ok(image)
 }
 
-/// Returns the byte length of `name` at the root of the state disk image, if present.
+/// Returns the contents of `name` at the root of the state disk image, if present.
 ///
 /// Inspects a temporary copy so journal replay does not repair or mutate the raw image
 /// before a subsequent guest boot.
-pub fn disk_file_len(state_dir: &Path, name: &str) -> Result<Option<u64>> {
+pub fn disk_file(state_dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
     let image = state_dir.join(DISK);
     let scratch = tempfile::tempdir()?;
     let copy = scratch.path().join(DISK);
@@ -178,7 +178,12 @@ pub fn disk_file_len(state_dir: &Path, name: &str) -> Result<Option<u64>> {
     if String::from_utf8_lossy(&out.stderr).contains("File not found") {
         return Ok(None);
     }
-    Ok(Some(out.stdout.len() as u64))
+    Ok(Some(out.stdout))
+}
+
+/// Returns the byte length of `name` at the root of the state disk image, if present.
+pub fn disk_file_len(state_dir: &Path, name: &str) -> Result<Option<u64>> {
+    Ok(disk_file(state_dir, name)?.map(|bytes| bytes.len() as u64))
 }
 
 fn rtc_base(at: SystemTime) -> Result<String> {

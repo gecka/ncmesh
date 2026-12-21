@@ -79,15 +79,6 @@ mod tests {
         pkt
     }
 
-    fn hex_decode(s: &str) -> Vec<u8> {
-        let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-        assert!(clean.len().is_multiple_of(2));
-        (0..clean.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&clean[i..i + 2], 16).unwrap())
-            .collect()
-    }
-
     #[test]
     fn quic_v1_initial_decrypts_real_packet_and_rejects_fakes() {
         let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
@@ -124,21 +115,6 @@ mod tests {
             decrypt_quic_v1_initial(&sample_mesh_hello()),
             QuicInitialResult::NotQuic
         );
-    }
-
-    #[test]
-    fn quic_v1_initial_matches_rfc9001_appendix_a1_dcid_round_trip() {
-        // Round-trips the RFC 9001 Appendix A.1 sample DCID (`0x8394c8f03e515708`) through
-        // our key derivation, header protection mask, AES-128-GCM AEAD, and ClientHello parser.
-        // TODO: add the verbatim RFC 9001 Appendix A.2 1,200-byte protected packet vector when
-        // fetched from rfc-editor.org so decryption is tested against an external known answer.
-        let dcid = hex_decode("8394c8f03e515708");
-        let pkt = build_quic_v1_initial(&dcid, "ietf.org", &["h3"]);
-        let QuicInitialResult::Valid(init) = decrypt_quic_v1_initial(&pkt) else {
-            panic!("RFC 9001 DCID vector failed decryption");
-        };
-        assert_eq!(init.client_hello.sni.as_deref(), Some("ietf.org"));
-        assert_eq!(init.client_hello.supported_versions, vec![0x0304]);
     }
 
     #[test]

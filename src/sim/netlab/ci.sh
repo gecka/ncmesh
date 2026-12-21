@@ -17,7 +17,8 @@ vm-image
 run    Runs the named suites from <dir> and fails after the last suite if any
        test failed. "faults:1/2" runs the first half of the faults suite.
        --ignored runs only the quarantined tests. NETLAB_THREADS sets how many
-       tests run at once (default 1).
+       tests run at once (default 1). The guest suites (machine, vm_selftest)
+       need vm-image <dir> first.
 
 Linux only. The suites are the file names under src/sim/netlab/tests plus
 mesh_netlab for the unit tests.
@@ -25,6 +26,8 @@ EOF
 }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Suites that boot guests (mesh_netlab::vm_enabled).
+VM_SUITES=(machine vm_selftest)
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 
 build() {
@@ -95,9 +98,14 @@ run() {
     export MESH_NODE_BIN="${dir}/mesh-node"
     export MESH_RELAY_BIN="${dir}/mesh-relay"
     export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+    # The suites whose tests return early, and so pass having run nothing, unless
+    # MESH_NETLAB_VM=1. With the guest image present they always run.
+    local vm_image=false
     if [[ -f "${dir}/vm/vmlinuz" && -f "${dir}/vm/initrd.img" ]]; then
+        vm_image=true
         export MESH_VM_KERNEL="${dir}/vm/vmlinuz"
         export MESH_VM_INITRD="${dir}/vm/initrd.img"
+        export MESH_NETLAB_VM=1
     fi
     local failed=()
     local spec suite part parts bin
@@ -109,6 +117,10 @@ run() {
         bin="${dir}/tests/${suite}"
         if [[ ! -x "${bin}" ]]; then
             echo "no test executable for suite ${suite} in ${dir}/tests" >&2
+            exit 2
+        fi
+        if [[ " ${VM_SUITES[*]} " == *" ${suite} "* && "${vm_image}" != true ]]; then
+            echo "suite ${suite} needs the guest image: run ci.sh vm-image ${dir} first" >&2
             exit 2
         fi
         local all_names=() names=()

@@ -704,6 +704,15 @@ async fn handshake_timeout_expires_stalled_handshake_and_frees_address() {
     barrier.close_gracefully().await;
     assert!(socket.try_recv_from(&mut buf).is_err());
     assert!(relay.stats.rejected.load(Ordering::Relaxed) > before_reject);
+    // The barrier counted as an open connection until the relay processes its close,
+    // which happens on another task: wait for that instead of assuming an order.
+    timeout(Duration::from_secs(1), async {
+        while relay.stats.active_webrtc_conns.load(Ordering::Relaxed) != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("relay did not release the barrier connection");
 
     // Refreshing at t=6 s must still get a reply from the original handshake and must
     // NOT push its fixed 8 s deadline past t=8 s.
@@ -716,12 +725,14 @@ async fn handshake_timeout_expires_stalled_handshake_and_frees_address() {
     assert_eq!(relay.stats.active_webrtc_conns.load(Ordering::Relaxed), 0);
 
     // Wait just past WebRtc::handshake_timeout() (8 s from t=0, only 2.4 s after the last STUN
-    // keepalive) and verify the address is immediately free within 2 s (well before ICE timeout).
+    // keepalive) and verify the address is free at once. A new handshake takes well under
+    // 100 ms on loopback, so the 600 ms budget bounds the timeout at about 9 s: a timeout
+    // regressed to 10 s would still hold the address and fail here.
     tokio::time::sleep_until(started + Duration::from_millis(8_400)).await;
     let mut recovered = Client::from_socket(socket, relay.webrtc);
-    let opened = timeout(Duration::from_secs(2), recovered.next())
+    let opened = timeout(Duration::from_millis(600), recovered.next())
         .await
-        .expect("handshake_timeout did not free stalled address within 8.4s + 2s");
+        .expect("handshake_timeout did not free stalled address within 8.4s + 0.6s");
     assert!(matches!(opened, Happened::Open));
     let peers = recovered.bind(&NodeId([3; 48]), &NodeId::ZERO).await;
     assert_eq!(peers.self_addr, stalled_addr);

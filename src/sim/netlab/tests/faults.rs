@@ -321,8 +321,9 @@ async fn roam_between_two_interfaces() -> Result<()> {
     wifi.link_down().await?;
     pair.b.dev.set_default_route("eth1").await?;
     let roamed = Instant::now();
-    // Only peer-a sees a new WAN address for peer-b; peer-b keeps peer-a's address,
-    // so observe + check_paths + hold_from below verify peer-b after the roam completes.
+    // Only peer-a sees a new WAN address for peer-b. Peer-b keeps peer-a's address but
+    // may drop to the relay while its interface changes, and returns to direct later
+    // than peer-a does: wait for both, then hold.
     checks.check(
         "peer-a is direct to the remaining interface",
         pair.a
@@ -348,11 +349,9 @@ async fn roam_between_two_interfaces() -> Result<()> {
         &pair.a,
         mobile_wan,
     );
-    pair.check_paths(
-        &mut checks,
-        "on the remaining interface",
-        Path::Direct,
-        Path::Direct,
+    checks.check(
+        "both sides are direct on the remaining interface",
+        pair.reach_within(Path::Direct, DIRECT_RETURN).await,
     );
     pair.hold_from(&mut checks, "on the remaining interface", SETTLE_WINDOW)
         .await;
@@ -878,7 +877,11 @@ async fn nat_rebinding(label: &str, kind_a: Kind, want: Path) -> Result<()> {
             .wait_new_path(Path::Direct, pair.ip_b, rebound, DIRECT_RETURN)
             .await;
         checks.check("peer-a moves to the rebound direct address", res_a);
-        pair.check_paths(&mut checks, "after the NAT rebinding", want, want);
+        // Peer-b may have dropped to the relay too and upgrades on its own schedule.
+        checks.check(
+            "both sides are direct after the NAT rebinding",
+            pair.reach_within(want, DIRECT_RETURN).await,
+        );
         checks.require(pair.a.transports().last().copied() != before, || {
             format!(
                 "peer-a still reports the address peer-b had before the NAT rebinding: {:?}",
@@ -1041,7 +1044,11 @@ async fn address_renewal(label: &str, plan: Plan, want: Path) -> Result<()> {
             .wait_new_path(Path::Direct, pair.ip_b, renewed, DIRECT_RETURN)
             .await;
         checks.check("peer-a moves to peer-b's post-renewal direct path", res_a);
-        pair.check_paths(&mut checks, "after the address renewal", want, want);
+        // Peer-b may have dropped to the relay too and upgrades on its own schedule.
+        checks.check(
+            "both sides are direct after the address renewal",
+            pair.reach_within(want, DIRECT_RETURN).await,
+        );
     } else {
         checks.check(
             "both sides are on the expected path again",
@@ -1082,6 +1089,9 @@ async fn direct_upgrade_holds_after_direct_outage_and_rebind() -> Result<()> {
     // direct target with zero ProbeLoss and immediately upgrades both ends,
     // while peer-b keeps its stale ProbeLoss entry for peer-a's unchanged WAN.
     let site_z = pair.world.add_site("site-z", Kind::Public).await?;
+    // Taken before the cut is lifted: a Direct event between lifting it and the replug
+    // is still a new upgrade and must count.
+    let moved = Instant::now();
     remove_udp_cut(&pair.site_b.router).await?;
     pair.b
         .dev
@@ -1089,7 +1099,6 @@ async fn direct_upgrade_holds_after_direct_outage_and_rebind() -> Result<()> {
         .ok_or_else(|| anyhow!("peer-b has no default iface"))?
         .replug(site_z.router.id())
         .await?;
-    let moved = Instant::now();
     // Both sides fell back to Path::Relay above, so both must emit a new Direct event.
     let (res_a, res_b) = tokio::join!(
         pair.a
