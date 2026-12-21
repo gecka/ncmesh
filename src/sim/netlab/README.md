@@ -265,6 +265,10 @@ A restarted node must reach the expected path with no downgrade, no same-tier ch
 | `long_freeze_behind_a_short_nat_timeout_recovers` | the handshake-starting peer behind a 30 s NAT UDP timeout is frozen for `FREEZE_LONG` (40 s); the unfrozen peer closes the session, and after thaw both reconnect and return to direct |
 | `long_freeze_of_the_accepting_side_recovers` | the same `FREEZE_LONG` (40 s) freeze behind a 30 s NAT UDP timeout on the handshake-accepting peer |
 | `doze_cycles_keep_delivering_in_every_awake_window` | a relay-only pair undergoes `DOZE_CYCLES` (4) cycles of `DOZE_ASLEEP` (25 s) frozen and `DOZE_AWAKE` (5 s) thawed, delivering both ways in every awake window and holding relay afterward |
+| `offline_gap_then_another_network` | peer-b goes offline (`set_offline`) for `OFFLINE_SHORT` (6 s) or `OFFLINE_LONG` (60 s), moves to another `Easy` site, and comes back online; the short gap keeps the session and recovers within `RECOVERY_DEFAULT`, the long gap closes both sides before reconnecting, and both end direct to the new site's uplink |
+| `both_peers_roam_at_once` | both peers are replugged to fresh `Easy` sites at the same moment; delivery continues within `RECOVERY_DEFAULT`, the session survives, and both return to direct reporting each other's new uplink |
+| `roam_during_the_first_handshake` | peer-b starts behind a 100 ms link delay and is replugged to another `Easy` site (with no extra delay) after sending its first packet while neither side has connected; both reach `CONNECTED` with one session, direct to peer-b's new uplink |
+| `mobile_link_relayed_pair_roams` | a UDP-relayed `CgnatHard` and `Easy` pair with `MOBILE_LINK` on peer-a replugs peer-a to a second `CgnatHard` site with `MOBILE_LINK` re-applied; delivery resumes within `RECOVERY_DEFAULT`, the session survives, both stay on `Path::Relay` for `SETTLE_WINDOW`, and neither uses the TCP relay |
 
 ### Storage (`tests/storage.rs`)
 

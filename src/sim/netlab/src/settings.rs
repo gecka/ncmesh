@@ -113,6 +113,13 @@ pub const DOZE_ASLEEP: Duration = Duration::from_secs(25);
 /// Number of freeze/thaw cycles in the doze test.
 pub const DOZE_CYCLES: usize = 4;
 
+/// Short offline gap (all interfaces down): under `Liveness::peer_timeout()`
+/// (10 s) so the session must survive across the gap and network change.
+pub const OFFLINE_SHORT: Duration = Duration::from_secs(6);
+/// Long offline gap (all interfaces down): over `Liveness::peer_timeout()`
+/// (10 s) so both peers must close the session before coming back online.
+pub const OFFLINE_LONG: Duration = Duration::from_secs(60);
+
 pub const VM_BOOT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const VM_GUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const VM_MEMORY_MIB: u32 = 256;
