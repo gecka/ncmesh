@@ -1001,22 +1001,36 @@ async fn handshake_admission_limit_protects_open_channels_and_recovers() {
         burst.push((sock, req));
     }
     let burst_started = std::time::Instant::now();
+    let mut yields = Vec::new();
     for (idx, (sock, req)) in burst.iter().enumerate() {
         sock.send_to(req, relay.webrtc).unwrap();
         if idx % 32 == 31 {
+            let yield_started = std::time::Instant::now();
             tokio::task::yield_now().await;
+            yields.push(yield_started.elapsed());
         }
     }
+    let sent_in = burst_started.elapsed();
 
     // Existing open session stays responsive through the burst.
+    let bind_started = std::time::Instant::now();
     let peers = established.bind(&NodeId([5; 48]), &NodeId::ZERO).await;
+    let bound_in = bind_started.elapsed();
     assert_eq!(peers.self_addr, established.socket.local_addr().unwrap());
 
     let rejected = relay.stats.rejected.load(Ordering::Relaxed);
+    let load = |counter: &std::sync::atomic::AtomicU64| counter.load(Ordering::Relaxed);
     assert!(
         rejected >= 20,
-        "expected admission limit to reject excess handshakes, got {rejected} in {:?}",
-        burst_started.elapsed()
+        "expected admission limit to reject excess handshakes, got {rejected} in {:?}; \
+         sent in {sent_in:?}, yields {yields:?}, bound in {bound_in:?}; packets_in {}, \
+         active_webrtc_conns {}, send_errors {}, challenges_sent {}, peers_sent {}",
+        burst_started.elapsed(),
+        load(&relay.stats.packets_in),
+        load(&relay.stats.active_webrtc_conns),
+        load(&relay.stats.send_errors),
+        load(&relay.stats.challenges_sent),
+        load(&relay.stats.peers_sent),
     );
 
     // Wait for token bucket refill (64/s => ~6 tokens in 100 ms) and confirm recovery.
