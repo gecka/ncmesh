@@ -619,7 +619,6 @@ async fn tcp_only_ban_does_not_disturb_udp_session() -> Result<()> {
         .map_err(|err| anyhow!("TCP probe to {remote_tcp} failed before the ban: {err}"))?;
 
     // Apply the TCP-only ban on the live session.
-    let before = dpi.stats();
     dpi.set_policy(
         DpiPolicy::for_subnet(REMOTE_DC_NET.0, REMOTE_DC_NET.1)
             .with_ip_ban(REMOTE_DC_NET, IpBanMode::TcpOnly),
@@ -629,19 +628,28 @@ async fn tcp_only_ban_does_not_disturb_udp_session() -> Result<()> {
     checks.require(tcp_probe.is_err(), || {
         format!("expected TCP probe to {remote_tcp} to be blocked by TcpOnly ban")
     });
+    // The probe's own drops end here: whatever the ban drops after this point is TCP
+    // that the peers themselves sent to the relay.
+    let after_probe = dpi.stats();
 
     pair.hold_from(&mut checks, "with TCP banned and UDP open", SETTLE_WINDOW)
         .await;
     pair.check_undisturbed(&mut checks, "UDP session undisturbed by TcpOnly ban");
     pair.check_sessions(&mut checks, "single session");
     let stats = dpi.stats();
+    // Without peer TCP to drop, the hold would show nothing about a TCP ban.
+    checks.require(stats.packets_dropped > after_probe.packets_dropped, || {
+        format!(
+            "expected the TcpOnly ban to drop the peers' own TCP to the relay during the hold, \
+             after_probe={after_probe:?} after_hold={stats:?}"
+        )
+    });
     checks.require(
-        stats.packets_seen > before.packets_seen
-            && stats.packets_dropped > before.packets_dropped
-            && stats.packets_accepted > before.packets_accepted,
+        stats.packets_accepted > after_probe.packets_accepted,
         || {
             format!(
-                "expected TcpOnly ban to drop TCP while accepting UDP, before={before:?} after={stats:?}"
+                "expected the TcpOnly ban to accept UDP during the hold, \
+                 after_probe={after_probe:?} after_hold={stats:?}"
             )
         },
     );
