@@ -1000,6 +1000,7 @@ async fn handshake_admission_limit_protects_open_channels_and_recovers() {
         let req = build_stun_packet(0x0001, &format!("{ufrag}:peer"), ufrag.as_bytes(), false);
         burst.push((sock, req));
     }
+    let burst_started = std::time::Instant::now();
     for (idx, (sock, req)) in burst.iter().enumerate() {
         sock.send_to(req, relay.webrtc).unwrap();
         if idx % 32 == 31 {
@@ -1014,7 +1015,8 @@ async fn handshake_admission_limit_protects_open_channels_and_recovers() {
     let rejected = relay.stats.rejected.load(Ordering::Relaxed);
     assert!(
         rejected >= 20,
-        "expected admission limit to reject excess handshakes, got {rejected}"
+        "expected admission limit to reject excess handshakes, got {rejected} in {:?}",
+        burst_started.elapsed()
     );
 
     // Wait for token bucket refill (64/s => ~6 tokens in 100 ms) and confirm recovery.

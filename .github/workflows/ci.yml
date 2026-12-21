@@ -378,9 +378,11 @@ jobs:
         run: cargo test --locked -p ncmesh --lib
 
       - name: Test the relay
+        if: ${{ !cancelled() }}
         run: cargo test --locked -p mesh-relay
 
       - name: Test the pure Go peer
+        if: ${{ !cancelled() }}
         working-directory: src/shared/meshgo
         env:
           GOWORK: "off"
