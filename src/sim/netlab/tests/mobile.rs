@@ -1,16 +1,21 @@
 #![cfg(target_os = "linux")]
 
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use mesh_netlab::fault::{egress_count, set_offline, set_online};
+use mesh_netlab::fault::{
+    egress_count, install_udp_block, remove_udp_block, set_offline, set_online,
+};
 use mesh_netlab::{
     Checks, DEFAULT_SEND_INTERVAL_MS, DIRECT_RETURN, DOZE_ASLEEP, DOZE_AWAKE, DOZE_CYCLES,
-    EXPECT_TIMEOUT, FREEZE_LONG, FREEZE_SHORT, Kind, MOBILE_LINK, Node, NodeArgs, OFFLINE_LONG,
-    OFFLINE_SHORT, POLL_INTERVAL, Pair, PairOpts, Path, Plan, RECOVERY_DEFAULT, RECOVERY_FAST,
-    SETTLE_WINDOW, SiteOpts, lan_ip,
+    EXPECT_TIMEOUT, FREEZE_LONG, FREEZE_SHORT, HANDOVER_BLACKOUT, IDLE_DIRECT_MAX_PACKETS,
+    IDLE_RELAY_MAX_PACKETS, IDLE_WINDOW, Kind, MOBILE_LINK, Node, NodeArgs, OFFLINE_LONG,
+    OFFLINE_SHORT, POLL_INTERVAL, Pair, PairOpts, Path, Plan, RADIO_SPIKE, RADIO_SPIKE_MS,
+    RECOVERY_DEFAULT, RECOVERY_FAST, SETTLE_WINDOW, SiteOpts, lan_ip, watch_health,
 };
-use patchbay::{LinkCondition, LinkDirection};
+use patchbay::{Device, LinkCondition, LinkDirection};
+use tokio::process::Command;
 
 #[ctor::ctor(unsafe)]
 fn init() {
@@ -684,4 +689,453 @@ async fn mobile_link_relayed_pair_roams() -> Result<()> {
     checks.check("no TCP relay on peer-a", pair.a.assert_no_tcp_relay());
     checks.check("no TCP relay on peer-b", pair.b.assert_no_tcp_relay());
     pair.finish(checks).await
+}
+
+async fn run_tc(dev: &Device, args: &[&str]) -> Result<String> {
+    let mut cmd = Command::new("tc");
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = dev.as_root().spawn_command(cmd)?.wait_with_output().await?;
+    if !out.status.success() {
+        bail!(
+            "tc {} failed on {} ({}): {}",
+            args.join(" "),
+            dev.name(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+async fn delay_spike_case(label: &str, opts: PairOpts, want: Path) -> Result<()> {
+    let pair = Plan::new(label, Kind::Easy, Kind::Easy)
+        .await?
+        .connect(opts)
+        .await?;
+    let mut checks = Checks::new();
+    pair.settle_on(&mut checks, want, want).await?;
+
+    let iface_b = pair
+        .b
+        .dev
+        .default_iface()
+        .ok_or_else(|| anyhow!("peer-b has no default iface"))?;
+    let spike = Instant::now();
+    iface_b
+        .set_condition(
+            LinkCondition::new().latency_ms(RADIO_SPIKE_MS),
+            LinkDirection::Both,
+        )
+        .await?;
+    tokio::time::sleep(RADIO_SPIKE).await;
+    iface_b
+        .set_condition(LinkCondition::new(), LinkDirection::Both)
+        .await?;
+    let restored = Instant::now();
+
+    pair.observe(
+        &mut checks,
+        &format!("{label}, after restore"),
+        restored,
+        RECOVERY_FAST + Duration::from_secs(5),
+        0.0,
+        RECOVERY_FAST,
+    )
+    .await;
+    pair.check_sessions(
+        &mut checks,
+        &format!("{label}: session survives {RADIO_SPIKE:?} delay spike of {RADIO_SPIKE_MS} ms"),
+    );
+    if want == Path::Direct {
+        checks.check(
+            &format!("{label}: both sides return to direct"),
+            pair.reach_within(Path::Direct, DIRECT_RETURN).await,
+        );
+        pair.check_paths(
+            &mut checks,
+            &format!("{label}: back on direct"),
+            Path::Direct,
+            Path::Direct,
+        );
+        pair.hold_from(
+            &mut checks,
+            &format!("{label}: holding direct"),
+            SETTLE_WINDOW,
+        )
+        .await;
+    } else {
+        for (node, peer_ip) in [(&pair.a, pair.ip_b), (&pair.b, pair.ip_a)] {
+            let steps = node.steps_since(spike, peer_ip);
+            checks.require(steps.churn == 0, || {
+                format!(
+                    "{label}: {} had {} same-tier churn step(s) since spike; transports={:?}",
+                    node.dev.name(),
+                    steps.churn,
+                    node.transports()
+                )
+            });
+        }
+        pair.check_paths(
+            &mut checks,
+            &format!("{label}: stayed on relay"),
+            Path::Relay,
+            Path::Relay,
+        );
+    }
+    pair.finish(checks).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delay_spike_does_not_drop_the_session() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let direct = delay_spike_case("delay_spike_direct", PairOpts::default(), Path::Direct).await;
+    let relay = delay_spike_case(
+        "delay_spike_relay",
+        PairOpts {
+            relay_only: true,
+            ..Default::default()
+        },
+        Path::Relay,
+    )
+    .await;
+    let mut errors = Vec::new();
+    if let Err(err) = direct {
+        errors.push(format!("direct: {err}"));
+    }
+    if let Err(err) = relay {
+        errors.push(format!("relay: {err}"));
+    }
+    if !errors.is_empty() {
+        bail!("{}", errors.join("\n\n"));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn handover_blackout_does_not_drop_the_session() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let label = "handover_blackout";
+    let pair = Plan::new(label, Kind::Easy, Kind::Easy)
+        .await?
+        .connect(PairOpts::default())
+        .await?;
+    let mut checks = Checks::new();
+    pair.settle_on(&mut checks, Path::Direct, Path::Direct)
+        .await?;
+
+    install_udp_block(&pair.site_b.router).await?;
+    tokio::time::sleep(HANDOVER_BLACKOUT).await;
+    remove_udp_block(&pair.site_b.router).await?;
+    let restored = Instant::now();
+
+    pair.observe(
+        &mut checks,
+        &format!("{label}, after restore"),
+        restored,
+        RECOVERY_FAST + Duration::from_secs(5),
+        0.0,
+        RECOVERY_FAST,
+    )
+    .await;
+    pair.check_sessions(
+        &mut checks,
+        &format!("{label}: session survives {HANDOVER_BLACKOUT:?} UDP blackout"),
+    );
+    checks.check(
+        &format!("{label}: both sides return to direct"),
+        pair.reach_within(Path::Direct, DIRECT_RETURN).await,
+    );
+    pair.check_paths(
+        &mut checks,
+        &format!("{label}: back on direct"),
+        Path::Direct,
+        Path::Direct,
+    );
+    pair.hold_from(
+        &mut checks,
+        &format!("{label}: holding direct"),
+        SETTLE_WINDOW,
+    )
+    .await;
+    pair.finish(checks).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn first_packet_after_idle_is_late() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let label = "first_packet_after_idle_is_late";
+    let pair = Plan::new(label, Kind::Easy, Kind::Easy)
+        .await?
+        .connect(PairOpts {
+            send_interval_ms: Some(35_000),
+            ..Default::default()
+        })
+        .await?;
+    let mut checks = Checks::new();
+    pair.settle_on(&mut checks, Path::Direct, Path::Direct)
+        .await?;
+
+    watch_health(
+        &[&pair.a, &pair.b],
+        &[&pair.world.relay],
+        &mut checks,
+        Instant::now() + Duration::from_secs(20),
+    )
+    .await;
+
+    let iface_b = pair
+        .b
+        .dev
+        .default_iface()
+        .ok_or_else(|| anyhow!("peer-b has no default iface"))?;
+    iface_b
+        .set_condition(LinkCondition::new().latency_ms(1500), LinkDirection::Both)
+        .await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    iface_b
+        .set_condition(LinkCondition::new(), LinkDirection::Both)
+        .await?;
+
+    watch_health(
+        &[&pair.a, &pair.b],
+        &[&pair.world.relay],
+        &mut checks,
+        Instant::now() + Duration::from_secs(40),
+    )
+    .await;
+
+    pair.check_undisturbed(&mut checks, "after late packet following idle");
+    pair.check_paths(
+        &mut checks,
+        "after late packet following idle",
+        Path::Direct,
+        Path::Direct,
+    );
+    pair.finish(checks).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn deep_uplink_queue_keeps_the_session() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let label = "deep_uplink_queue_keeps_the_session";
+    let pair = Plan::new(label, Kind::Easy, Kind::Easy)
+        .await?
+        .connect(PairOpts {
+            message_b: Some("x".repeat(1024)),
+            send_interval_ms: Some(20),
+            ..Default::default()
+        })
+        .await?;
+    let mut checks = Checks::new();
+    pair.settle_on(&mut checks, Path::Direct, Path::Direct)
+        .await?;
+
+    let iface_b = pair
+        .b
+        .dev
+        .default_iface()
+        .ok_or_else(|| anyhow!("peer-b has no default iface"))?;
+    let ifname = iface_b.name().to_string();
+    iface_b
+        .set_condition(LinkCondition::new().rate_kbit(128), LinkDirection::Egress)
+        .await?;
+    let qdisc_before = run_tc(&pair.b.dev, &["qdisc", "show", "dev", &ifname]).await?;
+    eprintln!(
+        "{label}: qdisc after rate_kbit(128):\n{}",
+        qdisc_before.trim()
+    );
+    run_tc(
+        &pair.b.dev,
+        &[
+            "qdisc", "change", "dev", &ifname, "root", "handle", "1:", "netem", "limit", "200",
+        ],
+    )
+    .await?;
+    let qdisc_after = run_tc(&pair.b.dev, &["qdisc", "show", "dev", &ifname]).await?;
+    eprintln!(
+        "{label}: qdisc after netem limit 200:\n{}",
+        qdisc_after.trim()
+    );
+
+    let start = Instant::now();
+    let end = watch_health(
+        &[&pair.a, &pair.b],
+        &[&pair.world.relay],
+        &mut checks,
+        start + Duration::from_secs(30),
+    )
+    .await;
+    let qdisc_stats = run_tc(&pair.b.dev, &["-s", "qdisc", "show", "dev", &ifname]).await?;
+    eprintln!("{label}: qdisc stats after 30s:\n{}", qdisc_stats.trim());
+
+    let from_b = pair.a.flow(&pair.msg_b, start, end);
+    eprintln!(
+        "{label}: peer-a received {} msg_b in {:?} (max_gap={:?}); transports a={:?} b={:?}",
+        from_b.count,
+        end.duration_since(start),
+        from_b.max_gap,
+        pair.a.transports(),
+        pair.b.transports()
+    );
+    for node in [&pair.a, &pair.b] {
+        let closed = node.closed();
+        checks.require(closed.is_empty(), || {
+            format!(
+                "{label}: {} reported CLOSED during deep uplink queue: {closed:?}",
+                node.dev.name()
+            )
+        });
+    }
+    checks.require(from_b.count >= 100, || {
+        format!(
+            "{label}: peer-a received only {} msg_b over 30 s (expected at least 100)",
+            from_b.count
+        )
+    });
+
+    iface_b
+        .set_condition(LinkCondition::new(), LinkDirection::Egress)
+        .await?;
+    let qdisc_cleared = run_tc(&pair.b.dev, &["qdisc", "show", "dev", &ifname]).await?;
+    eprintln!("{label}: qdisc after clear:\n{}", qdisc_cleared.trim());
+
+    checks.check(
+        &format!("{label}: both sides return to direct"),
+        pair.reach_within(Path::Direct, DIRECT_RETURN).await,
+    );
+    pair.hold_from(
+        &mut checks,
+        &format!("{label}: holding direct after removing cap"),
+        SETTLE_WINDOW,
+    )
+    .await;
+    pair.finish(checks).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn asymmetric_link_goes_direct() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let plan = Plan::new("asymmetric_link_goes_direct", Kind::Easy, Kind::Easy).await?;
+    let iface_b = plan
+        .dev_b
+        .default_iface()
+        .ok_or_else(|| anyhow!("peer-b has no default iface"))?;
+    iface_b
+        .set_condition(
+            LinkCondition::new().rate_kbit(128).latency_ms(60),
+            LinkDirection::Egress,
+        )
+        .await?;
+    iface_b
+        .set_condition(
+            LinkCondition::new().rate_kbit(4000).latency_ms(60),
+            LinkDirection::Ingress,
+        )
+        .await?;
+    let pair = plan.connect(PairOpts::default()).await?;
+    pair.hold(Path::Direct, Path::Direct).await
+}
+
+async fn idle_budget_case(label: &str, opts: PairOpts, want: Path, max_packets: u64) -> Result<()> {
+    let pair = Plan::new(label, Kind::Easy, Kind::Easy)
+        .await?
+        .connect(opts)
+        .await?;
+    let mut checks = Checks::new();
+    pair.settle_on(&mut checks, want, want).await?;
+
+    watch_health(
+        &[&pair.a, &pair.b],
+        &[&pair.world.relay],
+        &mut checks,
+        Instant::now() + Duration::from_secs(15),
+    )
+    .await;
+
+    let before_a = egress_count(&pair.a.dev)?;
+    let before_b = egress_count(&pair.b.dev)?;
+    watch_health(
+        &[&pair.a, &pair.b],
+        &[&pair.world.relay],
+        &mut checks,
+        Instant::now() + IDLE_WINDOW,
+    )
+    .await;
+    let after_a = egress_count(&pair.a.dev)?;
+    let after_b = egress_count(&pair.b.dev)?;
+
+    let packets_a = after_a.packets.saturating_sub(before_a.packets);
+    let bytes_a = after_a.bytes.saturating_sub(before_a.bytes);
+    let packets_b = after_b.packets.saturating_sub(before_b.packets);
+    let bytes_b = after_b.bytes.saturating_sub(before_b.bytes);
+    eprintln!(
+        "{label}: idle over {IDLE_WINDOW:?}: peer-a {packets_a} packets ({bytes_a} bytes), peer-b {packets_b} packets ({bytes_b} bytes), limit 1..={max_packets}"
+    );
+
+    for (name, packets, bytes) in [
+        (pair.a.dev.name(), packets_a, bytes_a),
+        (pair.b.dev.name(), packets_b, bytes_b),
+    ] {
+        checks.require(packets >= 1, || {
+            format!("{label}: {name} sent 0 packets ({bytes} bytes) over {IDLE_WINDOW:?}")
+        });
+        checks.require(packets <= max_packets, || {
+            format!(
+                "{label}: {name} sent {packets} packets ({bytes} bytes) over {IDLE_WINDOW:?}, exceeding budget {max_packets}"
+            )
+        });
+    }
+    pair.finish(checks).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn idle_session_stays_within_its_packet_budget() -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let direct = idle_budget_case(
+        "idle_budget_direct",
+        PairOpts {
+            send_interval_ms: Some(3_600_000),
+            ..Default::default()
+        },
+        Path::Direct,
+        IDLE_DIRECT_MAX_PACKETS,
+    )
+    .await;
+    let relay = idle_budget_case(
+        "idle_budget_relay",
+        PairOpts {
+            relay_only: true,
+            send_interval_ms: Some(3_600_000),
+            ..Default::default()
+        },
+        Path::Relay,
+        IDLE_RELAY_MAX_PACKETS,
+    )
+    .await;
+    let mut errors = Vec::new();
+    if let Err(err) = direct {
+        errors.push(format!("direct: {err}"));
+    }
+    if let Err(err) = relay {
+        errors.push(format!("relay: {err}"));
+    }
+    if !errors.is_empty() {
+        bail!("{}", errors.join("\n\n"));
+    }
+    Ok(())
 }
