@@ -74,7 +74,8 @@ builds `mesh-node` and tests seed publication and store permissions. For Rust an
 checks creation, repair of inherited and explicitly modified directory permissions,
 rejection of junctions and file symlinks, preservation of existing external seed directory
 permissions, stale seed cleanup, and the single-writer lock, including its release when the
-holder is killed. The loopback job runs the `ncmesh` library tests, the `mesh-relay` unit
+holder is killed. The loopback job, built with optimization level 2 because unoptimized crypto is too slow
+for the relay's handshake limit test, runs the `ncmesh` library tests, the `mesh-relay` unit
 and integration tests, and the pure Go peer tests over loopback sockets. It does not run
 the Go and Rust interoperability tests, the Python and Node bindings, the C proofs or the
 simulators.

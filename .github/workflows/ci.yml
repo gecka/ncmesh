@@ -360,6 +360,9 @@ jobs:
     timeout-minutes: 45
     env:
       RUSTUP_TOOLCHAIN: "1.99.0"
+      # Unoptimised crypto on Windows takes about 78 ms per WebRTC handshake, so the
+      # relay's admission-limit test cannot send a burst faster than 64 per second.
+      CARGO_PROFILE_DEV_OPT_LEVEL: "2"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
