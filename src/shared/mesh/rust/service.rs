@@ -1321,9 +1321,13 @@ fn spawn_rebound_udp_reader(
     rt::spawn(async move {
         let mut rx_buf = [0u8; cover::UDP_DATAGRAM_CAP + 1];
         loop {
-            let Ok((len, from)) = socket.recv_from(&mut rx_buf).await else {
-                rt::sleep(settings::udp_retry_delay()).await;
-                continue;
+            let (len, from) = match socket.recv_from(&mut rx_buf).await {
+                Ok(got) => got,
+                Err(err) if crate::stream::udp_datagram_error(&err) => continue,
+                Err(_) => {
+                    rt::sleep(settings::udp_retry_delay()).await;
+                    continue;
+                }
             };
             if canonicalize_socket_addr(from) != relay_addr {
                 continue;
@@ -5500,7 +5504,9 @@ impl MeshService {
                 }
                 _ = async { rt::sleep_until(udp_retry.unwrap()).await }, if udp_retry.is_some() => udp_retry = None,
                 res = sock.recv_from(&mut rx_buf), if udp_retry.is_none() => {
-                    if let Err(err) = &res {
+                    if let Err(err) = &res
+                        && !crate::stream::udp_datagram_error(err)
+                    {
                         warn!("UDP receive failed: {err}");
                         udp_retry = Some(rt::TimerInstant::now() + settings::udp_retry_delay());
                     }
@@ -5653,6 +5659,99 @@ impl MeshService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const RECV_WAIT: Duration = Duration::from_secs(5);
+
+    async fn recv_bounded(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        tokio::time::timeout(RECV_WAIT, socket.recv_from(buf))
+            .await
+            .expect("no datagram or error arrived in time")
+    }
+
+    /// Reads until a datagram arrives. Every error on the way must be about one
+    /// datagram, never about the socket.
+    async fn recv_skipping_datagram_errors(socket: &UdpSocket, buf: &mut [u8]) -> usize {
+        for _ in 0..8 {
+            match recv_bounded(socket, buf).await {
+                Ok((len, _)) => return len,
+                Err(err) => assert!(
+                    crate::stream::udp_datagram_error(&err),
+                    "socket-level receive error: {err}"
+                ),
+            }
+        }
+        panic!("only datagram errors arrived");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_datagram_does_not_stop_the_next_receive() {
+        let receiver = bind_udp("127.0.0.1:0".parse().unwrap()).unwrap();
+        let to = receiver.local_addr().unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = [0u8; cover::UDP_DATAGRAM_CAP + 1];
+        sender
+            .send_to(&[0xAB; cover::UDP_DATAGRAM_CAP + 100], to)
+            .await
+            .unwrap();
+        sender.send_to(b"small", to).await.unwrap();
+        match recv_bounded(&receiver, &mut buf).await {
+            // Unix cuts the datagram to the buffer and reports no error.
+            Ok((len, _)) => {
+                #[cfg(windows)]
+                panic!("Windows must report an oversized datagram, got {len} bytes");
+                #[cfg(not(windows))]
+                assert_eq!(len, buf.len());
+            }
+            Err(err) => assert!(
+                crate::stream::udp_datagram_error(&err),
+                "socket-level receive error: {err}"
+            ),
+        }
+        let (len, _) = recv_bounded(&receiver, &mut buf).await.unwrap();
+        assert_eq!(&buf[..len], b"small");
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_port_does_not_stop_the_next_receive() {
+        let receiver = bind_udp("127.0.0.1:0".parse().unwrap()).unwrap();
+        let to = receiver.local_addr().unwrap();
+        let closed = {
+            let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            gone.local_addr().unwrap()
+        };
+        receiver.send_to(b"nobody", closed).await.unwrap();
+        let mut buf = [0u8; cover::UDP_DATAGRAM_CAP + 1];
+        #[cfg(windows)]
+        {
+            let err = recv_bounded(&receiver, &mut buf).await.unwrap_err();
+            assert!(
+                crate::stream::udp_datagram_error(&err),
+                "unexpected error: {err}"
+            );
+        }
+        let third = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        third.send_to(b"after", to).await.unwrap();
+        let len = recv_skipping_datagram_errors(&receiver, &mut buf).await;
+        assert_eq!(&buf[..len], b"after");
+    }
+
+    #[test]
+    fn only_datagram_errors_are_accepted() {
+        let unrelated = [
+            io::Error::from(io::ErrorKind::PermissionDenied),
+            io::Error::from(io::ErrorKind::Other),
+            io::Error::from_raw_os_error(1),
+        ];
+        for err in &unrelated {
+            assert!(!crate::stream::udp_datagram_error(err));
+        }
+        for code in [10040, 10052, 10054] {
+            assert_eq!(
+                crate::stream::udp_datagram_error(&io::Error::from_raw_os_error(code)),
+                cfg!(windows)
+            );
+        }
+    }
 
     #[tokio::test]
     async fn an_unspecified_ipv6_listener_serves_both_families() {

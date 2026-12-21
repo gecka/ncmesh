@@ -229,6 +229,7 @@ impl Worker {
                             self.receive(from, &buf[..len]).await;
                         }
                     }
+                    Err(err) if ncmesh::stream::udp_datagram_error(&err) => {}
                     Err(err) => {
                         warn!("WebRTC recv_from error on listener {}: {err}", self.idx);
                         retry = Some(tokio::time::Instant::now() + settings::socket_retry_delay());
