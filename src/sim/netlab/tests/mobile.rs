@@ -12,10 +12,10 @@ use mesh_netlab::fault::{
 use mesh_netlab::{
     Checks, DEFAULT_SEND_INTERVAL_MS, DIRECT_RETURN, DOZE_ASLEEP, DOZE_AWAKE, DOZE_CYCLES,
     EXPECT_TIMEOUT, FREEZE_LONG, FREEZE_SHORT, HANDOVER_BLACKOUT, IDLE_DIRECT_MAX_PACKETS,
-    IDLE_RELAY_MAX_PACKETS, IDLE_WINDOW, Kind, MOBILE_LINK, Node, NodeArgs, OFFLINE_CLOSE,
-    OFFLINE_KEEP_LIMIT, OFFLINE_LONG, OFFLINE_SHORT, POLL_INTERVAL, Pair, PairOpts, Path, Plan,
-    RADIO_SPIKE, RADIO_SPIKE_MS, RECOVERY_DEFAULT, RECOVERY_FAST, SETTLE_WINDOW, Site, SiteOpts,
-    Transport, World, lan_ip, nat64, watch_health,
+    IDLE_RELAY_MAX_PACKETS, IDLE_WINDOW, Kind, MOBILE_LINK, Node, NodeArgs, OFFLINE_LONG,
+    OFFLINE_SHORT, POLL_INTERVAL, Pair, PairOpts, Path, Plan, RADIO_SPIKE, RADIO_SPIKE_MS,
+    RECOVERY_DEFAULT, RECOVERY_FAST, SETTLE_WINDOW, Site, SiteOpts, Transport, World, lan_ip,
+    nat64, watch_health,
 };
 use patchbay::{Device, IpSupport, LinkCondition, LinkDirection, RouterPreset};
 use tokio::process::Command;
@@ -327,6 +327,15 @@ async fn wait_connected(node: &Node, timeout: Duration) -> Result<()> {
 }
 
 const ROLE_ATTEMPTS: usize = 16;
+/// The longest offline gap that must keep the session: under
+/// `Liveness::peer_timeout()` (10 s), with a margin. This does not hold today:
+/// the side that starts handshakes offers a new one about 7 s into the
+/// silence, and it replaces the live session once the peer is back.
+const OFFLINE_KEEP_LIMIT: Duration = Duration::from_secs(9);
+/// An offline gap over `Liveness::peer_timeout()` (10 s): both peers must close
+/// the session before coming back online. From about 9 to 11 s either outcome
+/// is allowed, so no test covers that range.
+const OFFLINE_CLOSE: Duration = Duration::from_secs(15);
 
 /// The handshake role of peer-b, the peer that goes offline.
 #[derive(Clone, Copy, Debug, PartialEq)]
