@@ -12,10 +12,10 @@ use mesh_netlab::fault::{
 use mesh_netlab::{
     Checks, DEFAULT_SEND_INTERVAL_MS, DIRECT_RETURN, DOZE_ASLEEP, DOZE_AWAKE, DOZE_CYCLES,
     EXPECT_TIMEOUT, FREEZE_LONG, FREEZE_SHORT, HANDOVER_BLACKOUT, IDLE_DIRECT_MAX_PACKETS,
-    IDLE_RELAY_MAX_PACKETS, IDLE_WINDOW, Kind, MOBILE_LINK, Node, NodeArgs, OFFLINE_LONG,
-    OFFLINE_SHORT, POLL_INTERVAL, Pair, PairOpts, Path, Plan, RADIO_SPIKE, RADIO_SPIKE_MS,
-    RECOVERY_DEFAULT, RECOVERY_FAST, SETTLE_WINDOW, Site, SiteOpts, Transport, World, lan_ip,
-    nat64, watch_health,
+    IDLE_RELAY_MAX_PACKETS, IDLE_WINDOW, Kind, MOBILE_LINK, Node, NodeArgs, OFFLINE_CLOSE,
+    OFFLINE_KEEP_LIMIT, OFFLINE_LONG, OFFLINE_SHORT, POLL_INTERVAL, Pair, PairOpts, Path, Plan,
+    RADIO_SPIKE, RADIO_SPIKE_MS, RECOVERY_DEFAULT, RECOVERY_FAST, SETTLE_WINDOW, Site, SiteOpts,
+    Transport, World, lan_ip, nat64, watch_health,
 };
 use patchbay::{Device, IpSupport, LinkCondition, LinkDirection, RouterPreset};
 use tokio::process::Command;
@@ -326,14 +326,61 @@ async fn wait_connected(node: &Node, timeout: Duration) -> Result<()> {
     }
 }
 
-async fn offline_gap_case(label: &str, gap: Duration, expect_close: bool) -> Result<()> {
-    let plan = Plan::new(label, Kind::Easy, Kind::Easy).await?;
-    let site_z = plan.world.add_site("site-z", Kind::Easy).await?;
+const ROLE_ATTEMPTS: usize = 16;
+
+/// The handshake role of peer-b, the peer that goes offline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Role {
+    Starts,
+    Accepts,
+}
+
+/// Only the peer with the lower id starts handshakes.
+fn role_of_b(pair: &Pair) -> Result<Role> {
+    Ok(if pair.b.node_id()? < pair.a.node_id()? {
+        Role::Starts
+    } else {
+        Role::Accepts
+    })
+}
+
+/// A connected pair and a second site to move to. Ids are random, so a wanted
+/// role for peer-b is found by building the pair again.
+async fn offline_pair(label: &str, role: Option<Role>) -> Result<(Pair, Site)> {
+    for _ in 0..ROLE_ATTEMPTS {
+        let plan = Plan::new(label, Kind::Easy, Kind::Easy).await?;
+        let site_z = plan.world.add_site("site-z", Kind::Easy).await?;
+        let pair = plan.connect(PairOpts::default()).await?;
+        let wanted = match role {
+            Some(role) => role_of_b(&pair)? == role,
+            None => true,
+        };
+        if wanted {
+            return Ok((pair, site_z));
+        }
+    }
+    bail!("{label}: no pair in {ROLE_ATTEMPTS} attempts gave peer-b the wanted handshake role")
+}
+
+async fn offline_gap_case(
+    label: &str,
+    gap: Duration,
+    expect_close: bool,
+    role: Option<Role>,
+) -> Result<()> {
+    if !mesh_netlab::enabled() {
+        return Ok(());
+    }
+    let (pair, site_z) = offline_pair(label, role).await?;
+    if let Some(role) = role {
+        let found = role_of_b(&pair)?;
+        anyhow::ensure!(found == role, "{label}: peer-b {found:?}, wanted {role:?}");
+        eprintln!("{label}: peer-b {found:?} handshakes");
+    }
     let new_wan = site_z
         .router
         .uplink_ip()
         .ok_or_else(|| anyhow!("site-z has no uplink ip"))?;
-    let pair = plan.connect(PairOpts::default()).await?;
     let mut checks = Checks::new();
     pair.settle_on(&mut checks, Path::Direct, Path::Direct)
         .await?;
@@ -417,6 +464,19 @@ async fn offline_gap_case(label: &str, gap: Duration, expect_close: bool) -> Res
             &pair.a,
             new_wan,
         );
+        let peer_b = role.map_or_else(String::new, |role| format!(", peer-b {role:?}"));
+        for node in [&pair.a, &pair.b] {
+            let connects = node.connects_since(offline_at);
+            let closed = node.closed_since(offline_at);
+            checks.require(connects == 0 && closed.is_empty(), || {
+                format!(
+                    "{label}: offline gap {gap:?}{peer_b}: {} did not keep its session, although \
+                     the gap was under the peer timeout: it was replaced or closed \
+                     (new CONNECTED={connects}, CLOSED={closed:?})",
+                    node.dev.name()
+                )
+            });
+        }
         pair.check_sessions(
             &mut checks,
             &format!("{label}: session survives short offline gap"),
@@ -427,23 +487,69 @@ async fn offline_gap_case(label: &str, gap: Duration, expect_close: bool) -> Res
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn offline_gap_then_another_network() -> Result<()> {
-    if !mesh_netlab::enabled() {
-        return Ok(());
-    }
-    let short = offline_gap_case("offline_short_then_site_z", OFFLINE_SHORT, false).await;
-    let long = offline_gap_case("offline_long_then_site_z", OFFLINE_LONG, true).await;
-    let mut errors = Vec::new();
-    if let Err(err) = short {
-        errors.push(format!("short gap: {err}"));
-    }
-    if let Err(err) = long {
-        errors.push(format!("long gap: {err}"));
-    }
-    if !errors.is_empty() {
-        bail!("{}", errors.join("\n\n"));
-    }
-    Ok(())
+async fn offline_6s_starting_peer_keeps_the_session() -> Result<()> {
+    offline_gap_case(
+        "offline_6s_starting_peer_keeps_the_session",
+        OFFLINE_SHORT,
+        false,
+        Some(Role::Starts),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn offline_6s_accepting_peer_keeps_the_session() -> Result<()> {
+    offline_gap_case(
+        "offline_6s_accepting_peer_keeps_the_session",
+        OFFLINE_SHORT,
+        false,
+        Some(Role::Accepts),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn offline_9s_starting_peer_keeps_the_session() -> Result<()> {
+    offline_gap_case(
+        "offline_9s_starting_peer_keeps_the_session",
+        OFFLINE_KEEP_LIMIT,
+        false,
+        Some(Role::Starts),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn offline_9s_accepting_peer_keeps_the_session() -> Result<()> {
+    offline_gap_case(
+        "offline_9s_accepting_peer_keeps_the_session",
+        OFFLINE_KEEP_LIMIT,
+        false,
+        Some(Role::Accepts),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn offline_15s_closes_and_reconnects() -> Result<()> {
+    offline_gap_case(
+        "offline_15s_closes_and_reconnects",
+        OFFLINE_CLOSE,
+        true,
+        None,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn offline_60s_closes_and_reconnects() -> Result<()> {
+    offline_gap_case(
+        "offline_60s_closes_and_reconnects",
+        OFFLINE_LONG,
+        true,
+        None,
+    )
+    .await
 }
 
 #[tokio::test(flavor = "current_thread")]

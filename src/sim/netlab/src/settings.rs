@@ -113,11 +113,26 @@ pub const DOZE_ASLEEP: Duration = Duration::from_secs(25);
 /// Number of freeze/thaw cycles in the doze test.
 pub const DOZE_CYCLES: usize = 4;
 
-/// Short offline gap (all interfaces down): under `Liveness::peer_timeout()`
-/// (10 s) so the session must survive across the gap and network change.
+// Offline gaps (all interfaces down), each followed by a move to another
+// network. The contract:
+// - up to 9 s: both peers keep the session, with no new CONNECTED and no
+//   CLOSED, and delivery resumes within `RECOVERY_DEFAULT`;
+// - about 9 to 11 s: either outcome is allowed if the peers recover, so no
+//   test asks for the same session there;
+// - over 11 s: both peers close during the gap, then reconnect.
+// A peer that really restarted has lost its session, so it must still be
+// offered a new one on time, about 7 s into the silence.
+
+/// A gap well inside the limit for keeping the session.
 pub const OFFLINE_SHORT: Duration = Duration::from_secs(6);
-/// Long offline gap (all interfaces down): over `Liveness::peer_timeout()`
-/// (10 s) so both peers must close the session before coming back online.
+/// The longest gap that must keep the session. This does not hold today: the
+/// side that starts handshakes offers a new one about 7 s into the silence,
+/// and it replaces the live session once the peer is back.
+pub const OFFLINE_KEEP_LIMIT: Duration = Duration::from_secs(9);
+/// A gap past the limit, over `Liveness::peer_timeout()` (10 s): both peers
+/// must close the session before coming back online.
+pub const OFFLINE_CLOSE: Duration = Duration::from_secs(15);
+/// A long gap, with the same outcome as `OFFLINE_CLOSE`.
 pub const OFFLINE_LONG: Duration = Duration::from_secs(60);
 
 /// Cellular radio delay spike latency (one-way ms).
